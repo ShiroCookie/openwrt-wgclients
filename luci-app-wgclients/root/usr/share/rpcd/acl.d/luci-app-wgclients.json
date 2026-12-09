@@ -1,0 +1,15 @@
+{
+	"luci-app-wgclients": {
+		"description": "Grant access to WireGuard client management",
+		"read": {
+			"ubus": {
+				"luci.wgclients": [ "get" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.wgclients": [ "add_peer", "update_peer", "delete_peer", "peer_config", "save_settings", "setup" ]
+			}
+		}
+	}
+}

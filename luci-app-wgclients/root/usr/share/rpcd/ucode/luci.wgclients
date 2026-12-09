@@ -1,0 +1,614 @@
+// luci-app-wgclients: simple WireGuard client management for LuCI.
+// Everything is stored in UCI (network.<iface> + wireguard_<iface> sections),
+// changes are applied live with `wg set`, so existing tunnels stay up.
+
+'use strict';
+
+import { cursor } from 'uci';
+import { popen, readfile, writefile, stat } from 'fs';
+
+const CONFDIR = getenv('WGC_CONFDIR');   // only for testing
+const WG = getenv('WGC_WG') ?? 'wg';      // only for testing
+const RULE_NAME = 'Allow-WireGuard-wgclients';
+const KEY_RE = /^[A-Za-z0-9+\/]{43}=$/;
+const IFACE_RE = /^[A-Za-z0-9_]{1,15}$/;
+
+function is_key(s) {
+	return type(s) == 'string' && match(s, KEY_RE) != null;
+}
+
+function sq(s) {
+	return `'${replace(s ?? '', "'", "'\\''")}'`;
+}
+
+function run(cmd) {
+	const p = popen(cmd + ' 2>/dev/null');
+	if (!p)
+		return null;
+	const out = p.read('all');
+	return (p.close() == 0) ? trim(out) : null;
+}
+
+function arr(v) {
+	return (v == null) ? [] : ((type(v) == 'array') ? v : [ v ]);
+}
+
+function ensure_config() {
+	const p = (CONFDIR ?? '/etc/config') + '/wgclients';
+	if (!stat(p))
+		writefile(p, "config wgclients 'main'\n");
+}
+
+function uc() {
+	ensure_config();
+	return CONFDIR ? cursor(CONFDIR, CONFDIR + '/.delta') : cursor();
+}
+
+/* ---- IP helpers ---- */
+
+function parse_prefix(s) {
+	const m = match(s ?? '', /^([^\/]+)\/([0-9]+)$/);
+	if (!m)
+		return null;
+	const a = iptoarr(m[1]);
+	const bits = +m[2];
+	if (!a || bits > length(a) * 8)
+		return null;
+	return { addr: a, bits: bits };
+}
+
+function masked(a, bits) {
+	const r = [];
+	for (let i = 0; i < length(a); i++) {
+		const keep = min(8, max(0, bits - i * 8));
+		push(r, a[i] & ((0xff << (8 - keep)) & 0xff));
+	}
+	return r;
+}
+
+function add_offset(a, off) {
+	const r = [ ...a ];
+	for (let i = length(r) - 1; i >= 0 && off > 0; i--) {
+		const s = r[i] + off;
+		r[i] = s & 0xff;
+		off = s >> 8;
+	}
+	return r;
+}
+
+function host_addr(s) {
+	const m = match(s ?? '', /^([^\/]+)/);
+	const a = m ? iptoarr(m[1]) : null;
+	return a ? arrtoip(a) : null;
+}
+
+function valid_net(s) {
+	return parse_prefix(trim(s)) != null;
+}
+
+/* ---- reading state ---- */
+
+function load_settings(c) {
+	c.load('wgclients');
+	const s = c.get_all('wgclients', 'main') ?? {};
+	const st = {
+		interface: s.interface ?? 'wg0',
+		endpoint: s.endpoint ?? '',
+		dns: s.dns ?? '',
+		allowed_ips: s.allowed_ips ?? '0.0.0.0/0, ::/0',
+		keepalive: s.keepalive ?? '25',
+		mtu: s.mtu ?? ''
+	};
+	if (type(st.interface) != 'string' || !match(st.interface, IFACE_RE))
+		st.interface = 'wg0';
+	if (st.dns == '') {
+		c.load('network');
+		st.dns = host_addr(arr(c.get('network', 'lan', 'ipaddr'))[0]) ?? '';
+	}
+	return st;
+}
+
+function load_server(c, iface) {
+	c.load('network');
+	const s = c.get_all('network', iface);
+	const srv = { name: iface, exists: false, public_key: '', port: '', addresses: [], up: false };
+	if (!s)
+		return srv;
+	if (s.proto != 'wireguard')
+		return { ...srv, error: `Interface ${iface} existiert, ist aber kein WireGuard-Interface` };
+	srv.exists = true;
+	srv.port = s.listen_port ?? '';
+	srv.addresses = arr(s.addresses);
+	srv.private_key = s.private_key ?? '';
+	if (is_key(srv.private_key))
+		srv.public_key = run(`echo ${sq(srv.private_key)} | ${WG} pubkey`) ?? '';
+	return srv;
+}
+
+function load_peers(c, iface) {
+	c.load('network');
+	const peers = [];
+	c.foreach('network', 'wireguard_' + iface, function(s) {
+		push(peers, {
+			id: s['.name'],
+			name: s.description ?? s['.name'],
+			public_key: s.public_key ?? '',
+			private_key: s.private_key ?? '',
+			psk: s.preshared_key ?? '',
+			addresses: arr(s.allowed_ips),
+			disabled: s.disabled == '1',
+			has_config: is_key(s.private_key ?? '') ? true : false
+		});
+	});
+	return peers;
+}
+
+function find_peer(c, iface, id) {
+	for (let p in load_peers(c, iface))
+		if (p.id == id)
+			return p;
+	return null;
+}
+
+function wg_status(iface) {
+	const out = run(`${WG} show ${iface} dump`);
+	if (out == null)
+		return null;
+	const res = {};
+	const lines = split(out, '\n');
+	for (let i = 1; i < length(lines); i++) {
+		const f = split(lines[i], '\t');
+		if (length(f) < 8)
+			continue;
+		res[f[0]] = {
+			endpoint: (f[2] == '(none)') ? '' : f[2],
+			last_handshake: +f[4], rx: +f[5], tx: +f[6]
+		};
+	}
+	return res;
+}
+
+/* ---- live apply ---- */
+
+function wg_set_peer(iface, pub, psk, addrs) {
+	for (let a in addrs)
+		if (!valid_net(a))
+			return `ungültige Adresse ${a}`;
+	if (!is_key(pub) || (psk != '' && !is_key(psk)))
+		return 'ungültiger Schlüssel';
+	let cmd = `${WG} set ${iface} peer ${sq(pub)}`;
+	if (psk != '')
+		cmd += ' preshared-key /dev/stdin';
+	cmd += ` allowed-ips ${sq(join(',', addrs))} >/dev/null 2>&1`;
+	const p = popen(cmd, 'w');
+	if (!p)
+		return 'wg nicht gefunden';
+	p.write(psk + '\n');
+	return (p.close() == 0) ? null : 'wg set fehlgeschlagen (Interface aktiv?)';
+}
+
+function wg_remove_peer(iface, pub) {
+	if (!is_key(pub))
+		return null;
+	return (system(`${WG} set ${iface} peer ${sq(pub)} remove >/dev/null 2>&1`) == 0) ? null : 'wg set fehlgeschlagen (Interface aktiv?)';
+}
+
+function next_addresses(srv, peers) {
+	const used = {};
+	for (let p in peers)
+		for (let a in p.addresses)
+			if (host_addr(a))
+				used[host_addr(a)] = true;
+	let v4, v6;
+	for (let a in srv.addresses) {
+		const pf = parse_prefix(a);
+		if (!pf)
+			continue;
+		used[arrtoip(pf.addr)] = true;
+		if (length(pf.addr) == 4 && !v4)
+			v4 = pf;
+		else if (length(pf.addr) == 16 && !v6)
+			v6 = pf;
+	}
+	if (!v4)
+		return { error: 'Das Interface hat keine IPv4-Adresse mit Präfix (z. B. 10.8.0.1/24)' };
+	const base = masked(v4.addr, v4.bits);
+	const size = 1 << (32 - v4.bits);
+	for (let off = 1; off < size - 1; off++) {
+		const ip = arrtoip(add_offset(base, off));
+		if (used[ip])
+			continue;
+		const res = [ ip + '/32' ];
+		if (v6) {
+			const ip6 = arrtoip(add_offset(masked(v6.addr, v6.bits), off));
+			if (!used[ip6])
+				push(res, ip6 + '/128');
+		}
+		return { addresses: res };
+	}
+	return { error: 'Keine freie IP-Adresse mehr im VPN-Netz' };
+}
+
+function clean_name(s) {
+	s = trim(replace(s ?? "", /[\x01-\x1f\x7f]/g, ""));
+	return (length(s) > 0 && length(s) <= 64) ? s : null;
+}
+
+function endpoint_for(ep, port) {
+	ep = trim(ep);
+	if (match(ep, /^\[[0-9A-Fa-f:.]+\]:[0-9]+$/) || match(ep, /^[^:]+:[0-9]+$/))
+		return ep;                       // has its own port
+	ep = replace(ep, /^\[|\]$/g, '');
+	if (index(ep, ':') >= 0)
+		ep = `[${ep}]`;                  // IPv6 literal
+	return `${ep}:${port}`;
+}
+
+function client_config(st, srv, p) {
+	let s = '[Interface]\n';
+	s += `PrivateKey = ${p.private_key}\n`;
+	s += `Address = ${join(', ', p.addresses)}\n`;
+	if (st.dns != '')
+		s += `DNS = ${st.dns}\n`;
+	if (st.mtu != '')
+		s += `MTU = ${st.mtu}\n`;
+	s += '\n[Peer]\n';
+	s += `PublicKey = ${srv.public_key}\n`;
+	if (p.psk != '')
+		s += `PresharedKey = ${p.psk}\n`;
+	s += `AllowedIPs = ${st.allowed_ips}\n`;
+	s += `Endpoint = ${endpoint_for(st.endpoint, srv.port)}\n`;
+	if (st.keepalive != '' && st.keepalive != '0')
+		s += `PersistentKeepalive = ${st.keepalive}\n`;
+	return s;
+}
+
+function home_nets(c, srv) {
+	const nets = [];
+	c.load('network');
+	const lan = c.get_all('network', 'lan') ?? {};
+	for (let a in arr(lan.ipaddr)) {
+		let pf = parse_prefix(a);
+		if (!pf && iptoarr(a)) {
+			let bits = 24;
+			const m = iptoarr(lan.netmask ?? '');
+			if (m && length(m) == 4) {
+				bits = 0;
+				for (let b in m)
+					for (let x = b; x & 0x80; x = (x << 1) & 0xff)
+						bits++;
+			}
+			pf = { addr: iptoarr(a), bits: bits };
+		}
+		if (pf)
+			push(nets, `${arrtoip(masked(pf.addr, pf.bits))}/${pf.bits}`);
+	}
+	for (let a in srv.addresses) {
+		const pf = parse_prefix(a);
+		if (pf)
+			push(nets, `${arrtoip(masked(pf.addr, pf.bits))}/${pf.bits}`);
+	}
+	return nets;
+}
+
+function valid_port(p) {
+	return match(`${p}`, /^[0-9]{1,5}$/) && +p >= 1 && +p <= 65535;
+}
+
+/* ---- firewall setup ---- */
+
+function setup_firewall(c, iface, port, masq6) {
+	c.load('firewall');
+	let zone = null, have_rule = false, wan = null;
+	c.foreach('firewall', 'zone', function(s) {
+		if (index(arr(s.network), iface) >= 0)
+			zone = s.name;
+		if (s.name == 'wan')
+			wan = s['.name'];
+	});
+	c.foreach('firewall', 'rule', function(s) {
+		if (s.name == RULE_NAME)
+			have_rule = true;
+	});
+	if (!zone) {
+		zone = substr(iface, 0, 11);
+		let clash = false;
+		c.foreach('firewall', 'zone', function(s) { if (s.name == zone) clash = true; });
+		if (clash)
+			return `Es gibt schon eine Firewall-Zone "${zone}"`;
+		const z = c.add('firewall', 'zone');
+		c.set('firewall', z, 'name', zone);
+		c.set('firewall', z, 'input', 'ACCEPT');
+		c.set('firewall', z, 'output', 'ACCEPT');
+		c.set('firewall', z, 'forward', 'REJECT');
+		c.set('firewall', z, 'network', [ iface ]);
+		for (let dest in [ 'lan', 'wan' ]) {
+			const f = c.add('firewall', 'forwarding');
+			c.set('firewall', f, 'src', zone);
+			c.set('firewall', f, 'dest', dest);
+		}
+	}
+	if (!have_rule) {
+		const r = c.add('firewall', 'rule');
+		c.set('firewall', r, 'name', RULE_NAME);
+		c.set('firewall', r, 'src', 'wan');
+		c.set('firewall', r, 'proto', 'udp');
+		c.set('firewall', r, 'dest_port', `${port}`);
+		c.set('firewall', r, 'target', 'ACCEPT');
+	}
+	if (masq6 && wan)
+		c.set('firewall', wan, 'masq6', '1');
+	c.save('firewall');
+	c.commit('firewall');
+	return null;
+}
+
+function sys_warn(cmd, what) {
+	return (system(cmd + ' >/dev/null 2>&1') == 0) ? [] : [ `${what} fehlgeschlagen` ];
+}
+
+/* ---- diagnostics ---- */
+
+// Is UDP <port> accepted from the wan zone by some enabled firewall rule?
+function port_open(c, port) {
+	if (!valid_port(port))
+		return false;
+	c.load('firewall');
+	let open = false;
+	c.foreach('firewall', 'rule', function(s) {
+		if (s.enabled == '0' || s.src != 'wan' || s.target != 'ACCEPT' || s.dest)
+			return;
+		const proto = join(' ', arr(s.proto ?? 'tcp udp'));
+		if (!match(proto, /udp|all/))
+			return;
+		for (let dp in split(join(' ', arr(s.dest_port ?? '')), /[ ,]+/)) {
+			const m = match(dp, /^([0-9]+)([-:]([0-9]+))?$/);
+			if (m && +port >= +m[1] && +port <= +(m[3] ?? m[1]))
+				open = true;
+		}
+	});
+	return open;
+}
+
+// Hostname from an enabled DDNS service, as endpoint suggestion.
+function ddns_hint(c) {
+	let host = '';
+	if (!stat((CONFDIR ?? '/etc/config') + '/ddns'))
+		return host;
+	c.load('ddns');
+	c.foreach('ddns', 'service', function(s) {
+		if (host == '' && s.enabled == '1')
+			host = s.lookup_host ?? s.domain ?? '';
+	});
+	return match(host, /^[A-Za-z0-9.-]+$/) ? host : '';
+}
+
+/* ---- ubus methods ---- */
+
+const methods = {
+	get: {
+		call: function() {
+			const c = uc();
+			const st = load_settings(c);
+			const srv = load_server(c, st.interface);
+			let peers = [];
+			if (srv.exists) {
+				peers = load_peers(c, st.interface);
+				const status = wg_status(st.interface);
+				srv.up = status != null;
+				for (let p in peers) {
+					const s = status?.[p.public_key];
+					p.endpoint = s?.endpoint ?? '';
+					p.last_handshake = s?.last_handshake ?? 0;
+					p.rx = s?.rx ?? 0;
+					p.tx = s?.tx ?? 0;
+					delete p.private_key;
+					delete p.psk;
+				}
+			}
+			delete srv.private_key;
+			return { settings: st, server: srv, peers: peers, home_nets: home_nets(c, srv), now: time(),
+			         port_open: srv.exists ? port_open(c, srv.port) : true, ddns_hint: ddns_hint(c) };
+		}
+	},
+
+	add_peer: {
+		args: { name: 'name' },
+		call: function(req) {
+			const name = clean_name(req.args?.name);
+			if (!name)
+				return { error: 'Bitte einen Namen (max. 64 Zeichen) angeben' };
+			const c = uc();
+			const st = load_settings(c);
+			const srv = load_server(c, st.interface);
+			if (!srv.exists)
+				return { error: srv.error ?? `Interface ${st.interface} ist noch nicht eingerichtet` };
+			const na = next_addresses(srv, load_peers(c, st.interface));
+			if (na.error)
+				return { error: na.error };
+			const priv = run(`${WG} genkey`);
+			const psk = run(`${WG} genpsk`);
+			const pub = priv ? run(`echo ${sq(priv)} | ${WG} pubkey`) : null;
+			if (!is_key(priv ?? '') || !is_key(pub ?? '') || !is_key(psk ?? ''))
+				return { error: 'Schlüssel konnten nicht erzeugt werden (wireguard-tools installiert?)' };
+			const id = c.add('network', 'wireguard_' + st.interface);
+			c.set('network', id, 'description', name);
+			c.set('network', id, 'public_key', pub);
+			c.set('network', id, 'private_key', priv);
+			c.set('network', id, 'preshared_key', psk);
+			c.set('network', id, 'allowed_ips', na.addresses);
+			c.save('network');
+			c.commit('network');
+			const err = wg_set_peer(st.interface, pub, psk, na.addresses);
+			return { id: id, warnings: err ? [ 'Gespeichert, aber nicht live übernommen: ' + err ] : [] };
+		}
+	},
+
+	update_peer: {
+		args: { id: 'id', name: 'name', disabled: false },
+		call: function(req) {
+			const c = uc();
+			const st = load_settings(c);
+			const p = find_peer(c, st.interface, req.args?.id);
+			if (!p)
+				return { error: 'Client nicht gefunden' };
+			const warnings = [];
+			if (req.args.name != null) {
+				const name = clean_name(req.args.name);
+				if (!name)
+					return { error: 'Bitte einen Namen (max. 64 Zeichen) angeben' };
+				c.set('network', p.id, 'description', name);
+			}
+			const dis = req.args.disabled;
+			if (dis != null) {
+				if (dis)
+					c.set('network', p.id, 'disabled', '1');
+				else
+					c.delete('network', p.id, 'disabled');
+			}
+			c.save('network');
+			c.commit('network');
+			if (dis != null && !!dis != p.disabled) {
+				const err = dis ? wg_remove_peer(st.interface, p.public_key)
+				                : wg_set_peer(st.interface, p.public_key, p.psk, p.addresses);
+				if (err)
+					push(warnings, 'Gespeichert, aber nicht live übernommen: ' + err);
+			}
+			return { warnings: warnings };
+		}
+	},
+
+	delete_peer: {
+		args: { id: 'id' },
+		call: function(req) {
+			const c = uc();
+			const st = load_settings(c);
+			const p = find_peer(c, st.interface, req.args?.id);
+			if (!p)
+				return { error: 'Client nicht gefunden' };
+			c.delete('network', p.id);
+			c.save('network');
+			c.commit('network');
+			const err = wg_remove_peer(st.interface, p.public_key);
+			return { warnings: err ? [ 'Gelöscht, aber nicht live übernommen: ' + err ] : [] };
+		}
+	},
+
+	peer_config: {
+		args: { id: 'id' },
+		call: function(req) {
+			const c = uc();
+			const st = load_settings(c);
+			const srv = load_server(c, st.interface);
+			const p = find_peer(c, st.interface, req.args?.id);
+			if (!p)
+				return { error: 'Client nicht gefunden' };
+			if (!p.has_config)
+				return { error: 'Für diesen Client ist kein privater Schlüssel gespeichert (z. B. in LuCI ohne Schlüssel angelegt)' };
+			if (st.endpoint == '')
+				return { error: 'Bitte zuerst in den Einstellungen den Endpoint (DynDNS-Name oder IP) eintragen' };
+			return { name: p.name, config: client_config(st, srv, p) };
+		}
+	},
+
+	save_settings: {
+		args: { endpoint: 'endpoint', port: 'port', dns: 'dns', allowed_ips: 'allowed_ips', keepalive: 'keepalive', mtu: 'mtu' },
+		call: function(req) {
+			const a = req.args ?? {};
+			const v = {};
+			for (let k in [ 'endpoint', 'port', 'dns', 'allowed_ips', 'keepalive', 'mtu' ])
+				v[k] = trim(`${a[k] ?? ''}`);
+			if (v.endpoint != '' && (index(v.endpoint, '://') >= 0 || match(v.endpoint, /[[:space:]\/]/)))
+				return { error: 'Endpoint bitte nur als Name oder IP angeben, optional mit :Port (z. B. vpn.example.com:51820)' };
+			if (v.keepalive != '' && !match(v.keepalive, /^[0-9]{1,5}$/))
+				return { error: 'Keepalive muss eine Zahl sein' };
+			if (v.mtu != '' && (!match(v.mtu, /^[0-9]{4}$/) || +v.mtu < 1280 || +v.mtu > 1500))
+				return { error: 'MTU muss zwischen 1280 und 1500 liegen' };
+			for (let n in split(v.allowed_ips, /[, ]+/))
+				if (n != '' && !valid_net(n))
+					return { error: `Ungültiges Netz in AllowedIPs: ${n}` };
+			const c = uc();
+			for (let k in [ 'endpoint', 'dns', 'allowed_ips', 'keepalive', 'mtu' ]) {
+				if (v[k] == '')
+					c.delete('wgclients', 'main', k);
+				else
+					c.set('wgclients', 'main', k, v[k]);
+			}
+			c.save('wgclients');
+			c.commit('wgclients');
+
+			const warnings = [];
+			const st = load_settings(c);
+			const srv = load_server(c, st.interface);
+			if (srv.exists && v.port != '' && v.port != srv.port) {
+				if (!valid_port(v.port))
+					return { error: 'Ungültiger Port' };
+				c.set('network', st.interface, 'listen_port', v.port);
+				c.save('network');
+				c.commit('network');
+				c.load('firewall');
+				let changed = false;
+				c.foreach('firewall', 'rule', function(s) {
+					if (s.name == RULE_NAME) {
+						c.set('firewall', s['.name'], 'dest_port', v.port);
+						changed = true;
+					}
+				});
+				if (changed) {
+					c.save('firewall');
+					c.commit('firewall');
+					push(warnings, ...sys_warn('/etc/init.d/firewall reload', 'Firewall neu laden'));
+				}
+				push(warnings, ...sys_warn(`ifup ${st.interface}`, `ifup ${st.interface}`));
+				push(warnings, 'Port geändert: Alle Clients brauchen eine neue Konfiguration (QR-Code neu scannen).');
+			}
+			return { warnings: warnings };
+		}
+	},
+
+	setup: {
+		args: { port: 'port', subnet: 'subnet', ipv6: false, firewall: true },
+		call: function(req) {
+			const a = req.args ?? {};
+			const c = uc();
+			const st = load_settings(c);
+			const srv = load_server(c, st.interface);
+			if (srv.exists || srv.error)
+				return { error: srv.error ?? `Interface ${st.interface} existiert bereits` };
+			const pf = parse_prefix(a.subnet);
+			if (!pf || length(pf.addr) != 4 || pf.bits > 30 || pf.bits < 8 ||
+			    arrtoip(pf.addr) == arrtoip(masked(pf.addr, pf.bits)))
+				return { error: 'Subnetz bitte als Server-Adresse mit Präfix angeben, z. B. 10.8.0.1/24' };
+			if (!valid_port(a.port))
+				return { error: 'Ungültiger Port' };
+			const priv = run(`${WG} genkey`);
+			if (!is_key(priv ?? ''))
+				return { error: 'Schlüssel konnte nicht erzeugt werden (wireguard-tools installiert?)' };
+			const addrs = [ a.subnet ];
+			if (a.ipv6) {
+				const r = hexenc(readfile('/dev/urandom', 5));
+				push(addrs, `fd${substr(r, 0, 2)}:${substr(r, 2, 4)}:${substr(r, 6, 4)}::1/64`);
+			}
+			const n = st.interface;
+			c.set('network', n, 'interface');
+			c.set('network', n, 'proto', 'wireguard');
+			c.set('network', n, 'private_key', priv);
+			c.set('network', n, 'listen_port', `${a.port}`);
+			c.set('network', n, 'addresses', addrs);
+			c.save('network');
+			c.commit('network');
+			const warnings = [];
+			if (a.firewall) {
+				const err = setup_firewall(c, n, a.port, a.ipv6);
+				if (err)
+					push(warnings, 'Firewall nicht eingerichtet: ' + err);
+				else
+					push(warnings, ...sys_warn('/etc/init.d/firewall reload', 'Firewall neu laden'));
+			}
+			push(warnings, ...sys_warn(`ifup ${n}`, `ifup ${n}`));
+			return { warnings: warnings };
+		}
+	}
+};
+
+return { 'luci.wgclients': methods };
