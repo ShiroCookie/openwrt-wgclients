@@ -88,11 +88,25 @@ function valid_net(s) {
 
 /* ---- reading state ---- */
 
+// Without explicit setting: wg0 if it is WireGuard, else the first existing
+// WireGuard interface, else wg0 (will be offered for setup).
+function detect_interface(c) {
+	c.load('network');
+	if (c.get('network', 'wg0', 'proto') == 'wireguard')
+		return 'wg0';
+	let found = null;
+	c.foreach('network', 'interface', function(s) {
+		if (!found && s.proto == 'wireguard' && match(s['.name'], IFACE_RE))
+			found = s['.name'];
+	});
+	return found ?? 'wg0';
+}
+
 function load_settings(c) {
 	c.load('wgclients');
 	const s = c.get_all('wgclients', 'main') ?? {};
 	const st = {
-		interface: s.interface ?? 'wg0',
+		interface: s.interface ?? detect_interface(c),
 		endpoint: s.endpoint ?? '',
 		dns: s.dns ?? '',
 		allowed_ips: s.allowed_ips ?? '0.0.0.0/0, ::/0',
