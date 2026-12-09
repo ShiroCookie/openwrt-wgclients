@@ -88,39 +88,56 @@ function valid_net(s) {
 
 /* ---- reading state ---- */
 
-// An interface with a peer that has a fixed endpoint_host is an outgoing
-// tunnel (e.g. to a VPN provider). Those are never touched by this app.
-function is_outgoing(c, iface) {
+// Classify a WireGuard interface by its peers.
+// Outgoing tunnel (never touched): no listen_port and a peer with a fixed
+// endpoint_host - clients to a VPN provider look like that. A server always
+// needs a fixed listen_port; LuCI users often put their own DDNS name into the
+// peers' endpoint_host, so that alone is no reason to lock an interface.
+function wg_info(c, iface) {
 	c.load('network');
-	let out = false;
+	const info = { name: iface, port: c.get('network', iface, 'listen_port') ?? '', endpoints: false, default_route: false };
 	c.foreach('network', 'wireguard_' + iface, function(p) {
 		if (p.endpoint_host)
-			out = true;
+			info.endpoints = true;
+		for (let n in arr(p.allowed_ips))
+			if (n == '0.0.0.0/0' || n == '::/0')
+				info.default_route = true;
 	});
-	return out;
+	info.outgoing = info.port == '' && info.endpoints;
+	return info;
+}
+
+function is_outgoing(c, iface) {
+	return wg_info(c, iface).outgoing;
 }
 
 function wg_interfaces(c) {
 	c.load('network');
-	const list = [];
+	const names = [];
 	c.foreach('network', 'interface', function(s) {
 		if (s.proto == 'wireguard' && match(s['.name'], IFACE_RE))
-			push(list, { name: s['.name'], port: s.listen_port ?? '' });
+			push(names, s['.name']);
 	});
-	for (let i in list)
-		i.outgoing = is_outgoing(c, i.name);
-	return list;
+	// not inside foreach: wg_info reloads the package
+	return map(names, (n) => wg_info(c, n));
 }
 
-// Without explicit setting: wg0 if it is a WireGuard server, else the first
-// WireGuard server interface, else a free name (offered for setup).
+// Without explicit setting: the most server-like WireGuard interface (no peers
+// with endpoint or default route preferred, then wg0, then config order),
+// else a free name (offered for setup).
 function detect_interface(c) {
-	const servers = filter(wg_interfaces(c), (i) => !i.outgoing);
-	for (let i in servers)
-		if (i.name == 'wg0')
-			return 'wg0';
-	if (length(servers))
-		return servers[0].name;
+	let best = null, best_score = 99;
+	for (let i in wg_interfaces(c)) {
+		if (i.outgoing)
+			continue;
+		const score = (i.endpoints ? 2 : 0) + (i.default_route ? 4 : 0) + (i.name == 'wg0' ? 0 : 1);
+		if (score < best_score) {
+			best = i.name;
+			best_score = score;
+		}
+	}
+	if (best)
+		return best;
 	for (let n = 0; n < 100; n++)
 		if (!c.get('network', 'wg' + n))
 			return 'wg' + n;
@@ -156,7 +173,7 @@ function load_server(c, iface) {
 	if (s.proto != 'wireguard')
 		return { ...srv, error: `Interface ${iface} existiert, ist aber kein WireGuard-Interface` };
 	if (is_outgoing(c, iface))
-		return { ...srv, error: `Interface ${iface} ist ein ausgehender Tunnel (Peer mit festem Endpoint) und wird von dieser App nicht verändert. Bitte oben das Server-Interface auswählen.` };
+		return { ...srv, error: `Interface ${iface} ist ein ausgehender Tunnel (kein Listen-Port, Peer mit festem Endpoint) und wird von dieser App nicht verändert. Bitte oben das Server-Interface auswählen.` };
 	srv.exists = true;
 	srv.port = s.listen_port ?? '';
 	srv.addresses = arr(s.addresses);
