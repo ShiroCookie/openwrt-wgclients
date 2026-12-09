@@ -16,6 +16,7 @@ const callDelete = rpc.declare({ object: 'luci.wgclients', method: 'delete_peer'
 const callConfig = rpc.declare({ object: 'luci.wgclients', method: 'peer_config', params: [ 'id' ] });
 const callSettings = rpc.declare({ object: 'luci.wgclients', method: 'save_settings',
 	params: [ 'endpoint', 'port', 'dns', 'allowed_ips', 'keepalive', 'mtu' ] });
+const callSetIface = rpc.declare({ object: 'luci.wgclients', method: 'set_interface', params: [ 'interface' ] });
 const callSetup = rpc.declare({ object: 'luci.wgclients', method: 'setup', params: [ 'port', 'subnet', 'ipv6', 'firewall' ] });
 
 const ONLINE_SECS = 180;
@@ -306,10 +307,27 @@ return view.extend({
 		]);
 	},
 
+	// Interface picker: server interfaces selectable, outgoing tunnels shown but locked.
+	renderIfaceSelect: function() {
+		const d = this.data, cur = d.settings.interface;
+		const list = d.interfaces ?? [];
+		if (!list.length)
+			return d.server.name;
+		const opts = list.map((i) => E('option', {
+			'value': i.name, 'selected': i.name == cur ? '' : null, 'disabled': i.outgoing ? '' : null
+		}, [ i.outgoing ? _('%s (ausgehender Tunnel, wird nicht verändert)').format(i.name) : i.name ]));
+		if (!list.some((i) => i.name == cur))
+			opts.push(E('option', { 'value': cur, 'selected': '' }, [ _('%s (neu anlegen)').format(cur) ]));
+		return E('select', { 'class': 'cbi-input-select', 'style': 'width:auto;margin:0 .3em',
+			'change': ui.createHandlerFn(this, (ev) => callSetIface(ev.target.value)
+				.then(check).then(() => this.refresh()).catch(() => {})) }, opts);
+	},
+
 	renderAll: function() {
 		const d = this.data, srv = d.server;
-		const head = E('div', { 'class': 'cbi-map-descr' }, [
-			dot(srv.up), '%s · %s'.format(srv.name, !srv.exists ? _('nicht eingerichtet') : (srv.up ? _('aktiv') : _('nicht aktiv'))),
+		const head = E('div', { 'class': 'cbi-map-descr', 'style': 'display:flex;align-items:center;flex-wrap:wrap' }, [
+			dot(srv.up), _('Interface'), this.renderIfaceSelect(),
+			'· %s'.format(!srv.exists ? _('nicht eingerichtet') : (srv.up ? _('aktiv') : _('nicht aktiv'))),
 			srv.port ? _(' · Port %s').format(srv.port) : ''
 		]);
 		dom.content(this.root, [ head, srv.exists ? this.renderPeers() : this.renderSetup() ]);
@@ -321,7 +339,8 @@ return view.extend({
 		this.renderAll();
 		poll.add(() => {
 			// don't redraw while a dialog is open
-			if (!document.body.classList.contains('modal-overlay-active'))
+			if (!document.body.classList.contains('modal-overlay-active') &&
+			    document.activeElement?.tagName != 'SELECT')
 				return this.refresh();
 		}, 5);
 		return E('div', { 'class': 'cbi-map' }, [

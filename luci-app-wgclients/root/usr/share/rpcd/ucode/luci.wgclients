@@ -88,18 +88,43 @@ function valid_net(s) {
 
 /* ---- reading state ---- */
 
-// Without explicit setting: wg0 if it is WireGuard, else the first existing
-// WireGuard interface, else wg0 (will be offered for setup).
-function detect_interface(c) {
+// An interface with a peer that has a fixed endpoint_host is an outgoing
+// tunnel (e.g. to a VPN provider). Those are never touched by this app.
+function is_outgoing(c, iface) {
 	c.load('network');
-	if (c.get('network', 'wg0', 'proto') == 'wireguard')
-		return 'wg0';
-	let found = null;
-	c.foreach('network', 'interface', function(s) {
-		if (!found && s.proto == 'wireguard' && match(s['.name'], IFACE_RE))
-			found = s['.name'];
+	let out = false;
+	c.foreach('network', 'wireguard_' + iface, function(p) {
+		if (p.endpoint_host)
+			out = true;
 	});
-	return found ?? 'wg0';
+	return out;
+}
+
+function wg_interfaces(c) {
+	c.load('network');
+	const list = [];
+	c.foreach('network', 'interface', function(s) {
+		if (s.proto == 'wireguard' && match(s['.name'], IFACE_RE))
+			push(list, { name: s['.name'], port: s.listen_port ?? '' });
+	});
+	for (let i in list)
+		i.outgoing = is_outgoing(c, i.name);
+	return list;
+}
+
+// Without explicit setting: wg0 if it is a WireGuard server, else the first
+// WireGuard server interface, else a free name (offered for setup).
+function detect_interface(c) {
+	const servers = filter(wg_interfaces(c), (i) => !i.outgoing);
+	for (let i in servers)
+		if (i.name == 'wg0')
+			return 'wg0';
+	if (length(servers))
+		return servers[0].name;
+	for (let n = 0; n < 100; n++)
+		if (!c.get('network', 'wg' + n))
+			return 'wg' + n;
+	return 'wg0';
 }
 
 function load_settings(c) {
@@ -130,6 +155,8 @@ function load_server(c, iface) {
 		return srv;
 	if (s.proto != 'wireguard')
 		return { ...srv, error: `Interface ${iface} existiert, ist aber kein WireGuard-Interface` };
+	if (is_outgoing(c, iface))
+		return { ...srv, error: `Interface ${iface} ist ein ausgehender Tunnel (Peer mit festem Endpoint) und wird von dieser App nicht verändert. Bitte oben das Server-Interface auswählen.` };
 	srv.exists = true;
 	srv.port = s.listen_port ?? '';
 	srv.addresses = arr(s.addresses);
@@ -422,7 +449,8 @@ const methods = {
 			}
 			delete srv.private_key;
 			return { settings: st, server: srv, peers: peers, home_nets: home_nets(c, srv), now: time(),
-			         port_open: srv.exists ? port_open(c, srv.port) : true, ddns_hint: ddns_hint(c) };
+			         port_open: srv.exists ? port_open(c, srv.port) : true, ddns_hint: ddns_hint(c),
+			         interfaces: wg_interfaces(c), interface_auto: c.get('wgclients', 'main', 'interface') == null };
 		}
 	},
 
@@ -463,6 +491,9 @@ const methods = {
 		call: function(req) {
 			const c = uc();
 			const st = load_settings(c);
+			const srv = load_server(c, st.interface);
+			if (!srv.exists)
+				return { error: srv.error ?? `Interface ${st.interface} ist noch nicht eingerichtet` };
 			const p = find_peer(c, st.interface, req.args?.id);
 			if (!p)
 				return { error: 'Client nicht gefunden' };
@@ -497,6 +528,9 @@ const methods = {
 		call: function(req) {
 			const c = uc();
 			const st = load_settings(c);
+			const srv = load_server(c, st.interface);
+			if (!srv.exists)
+				return { error: srv.error ?? `Interface ${st.interface} ist noch nicht eingerichtet` };
 			const p = find_peer(c, st.interface, req.args?.id);
 			if (!p)
 				return { error: 'Client nicht gefunden' };
@@ -514,6 +548,8 @@ const methods = {
 			const c = uc();
 			const st = load_settings(c);
 			const srv = load_server(c, st.interface);
+			if (!srv.exists)
+				return { error: srv.error ?? `Interface ${st.interface} ist noch nicht eingerichtet` };
 			const p = find_peer(c, st.interface, req.args?.id);
 			if (!p)
 				return { error: 'Client nicht gefunden' };
@@ -577,6 +613,30 @@ const methods = {
 				push(warnings, 'Port geändert: Alle Clients brauchen eine neue Konfiguration (QR-Code neu scannen).');
 			}
 			return { warnings: warnings };
+		}
+	},
+
+	set_interface: {
+		args: { interface: 'interface' },
+		call: function(req) {
+			const n = trim(`${req.args?.interface ?? ''}`);
+			const c = uc();
+			if (n == '') {
+				c.delete('wgclients', 'main', 'interface');
+			} else {
+				if (!match(n, IFACE_RE))
+					return { error: 'Ungültiger Interface-Name' };
+				c.load('network');
+				const s = c.get_all('network', n);
+				if (s && s.proto != 'wireguard')
+					return { error: `Interface ${n} ist kein WireGuard-Interface` };
+				if (s && is_outgoing(c, n))
+					return { error: `Interface ${n} ist ein ausgehender Tunnel und kann nicht verwaltet werden` };
+				c.set('wgclients', 'main', 'interface', n);
+			}
+			c.save('wgclients');
+			c.commit('wgclients');
+			return { warnings: [] };
 		}
 	},
 

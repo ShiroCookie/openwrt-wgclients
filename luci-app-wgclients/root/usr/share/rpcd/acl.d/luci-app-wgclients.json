@@ -8,7 +8,7 @@
 		},
 		"write": {
 			"ubus": {
-				"luci.wgclients": [ "add_peer", "update_peer", "delete_peer", "peer_config", "save_settings", "setup" ]
+				"luci.wgclients": [ "add_peer", "update_peer", "delete_peer", "peer_config", "save_settings", "set_interface", "setup" ]
 			}
 		}
 	}
