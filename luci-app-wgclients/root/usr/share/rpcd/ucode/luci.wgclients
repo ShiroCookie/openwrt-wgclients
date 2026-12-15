@@ -195,6 +195,7 @@ function load_peers(c, iface) {
 			psk: s.preshared_key ?? '',
 			addresses: arr(s.allowed_ips),
 			disabled: s.disabled == '1',
+			tunnel: s.wgclients_tunnel ?? '',
 			has_config: is_key(s.private_key ?? '') ? true : false
 		});
 	});
@@ -302,7 +303,18 @@ function endpoint_for(ep, port) {
 	return `${ep}:${port}`;
 }
 
-function client_config(st, srv, p) {
+// Per-client tunnel mode: '' = global setting, 'all' = everything, 'home' = home networks only
+const TUNNELS = { '': true, all: true, home: true };
+
+function client_allowed_ips(st, p, home) {
+	if (p.tunnel == 'all')
+		return '0.0.0.0/0, ::/0';
+	if (p.tunnel == 'home' && length(home))
+		return join(', ', home);
+	return st.allowed_ips;
+}
+
+function client_config(st, srv, p, home) {
 	let s = '[Interface]\n';
 	s += `PrivateKey = ${p.private_key}\n`;
 	s += `Address = ${join(', ', p.addresses)}\n`;
@@ -314,7 +326,7 @@ function client_config(st, srv, p) {
 	s += `PublicKey = ${srv.public_key}\n`;
 	if (p.psk != '')
 		s += `PresharedKey = ${p.psk}\n`;
-	s += `AllowedIPs = ${st.allowed_ips}\n`;
+	s += `AllowedIPs = ${client_allowed_ips(st, p, home)}\n`;
 	s += `Endpoint = ${endpoint_for(st.endpoint, srv.port)}\n`;
 	if (st.keepalive != '' && st.keepalive != '0')
 		s += `PersistentKeepalive = ${st.keepalive}\n`;
@@ -472,11 +484,14 @@ const methods = {
 	},
 
 	add_peer: {
-		args: { name: 'name' },
+		args: { name: 'name', tunnel: 'tunnel' },
 		call: function(req) {
 			const name = clean_name(req.args?.name);
 			if (!name)
 				return { error: 'Bitte einen Namen (max. 64 Zeichen) angeben' };
+			const tunnel = req.args?.tunnel ?? '';
+			if (!TUNNELS[tunnel])
+				return { error: 'Ungültiger Tunnel-Modus' };
 			const c = uc();
 			const st = load_settings(c);
 			const srv = load_server(c, st.interface);
@@ -496,6 +511,8 @@ const methods = {
 			c.set('network', id, 'private_key', priv);
 			c.set('network', id, 'preshared_key', psk);
 			c.set('network', id, 'allowed_ips', na.addresses);
+			if (tunnel != '')
+				c.set('network', id, 'wgclients_tunnel', tunnel);
 			c.save('network');
 			c.commit('network');
 			const err = wg_set_peer(st.interface, pub, psk, na.addresses);
@@ -504,7 +521,7 @@ const methods = {
 	},
 
 	update_peer: {
-		args: { id: 'id', name: 'name', disabled: false },
+		args: { id: 'id', name: 'name', disabled: false, tunnel: 'tunnel' },
 		call: function(req) {
 			const c = uc();
 			const st = load_settings(c);
@@ -520,6 +537,15 @@ const methods = {
 				if (!name)
 					return { error: 'Bitte einen Namen (max. 64 Zeichen) angeben' };
 				c.set('network', p.id, 'description', name);
+			}
+			const tunnel = req.args.tunnel;
+			if (tunnel != null) {
+				if (!TUNNELS[tunnel])
+					return { error: 'Ungültiger Tunnel-Modus' };
+				if (tunnel == '')
+					c.delete('network', p.id, 'wgclients_tunnel');
+				else
+					c.set('network', p.id, 'wgclients_tunnel', tunnel);
 			}
 			const dis = req.args.disabled;
 			if (dis != null) {
@@ -559,6 +585,37 @@ const methods = {
 		}
 	},
 
+	rekey_peer: {
+		args: { id: 'id' },
+		call: function(req) {
+			const c = uc();
+			const st = load_settings(c);
+			const srv = load_server(c, st.interface);
+			if (!srv.exists)
+				return { error: srv.error ?? `Interface ${st.interface} ist noch nicht eingerichtet` };
+			const p = find_peer(c, st.interface, req.args?.id);
+			if (!p)
+				return { error: 'Client nicht gefunden' };
+			const priv = run(`${WG} genkey`);
+			const psk = run(`${WG} genpsk`);
+			const pub = priv ? run(`echo ${sq(priv)} | ${WG} pubkey`) : null;
+			if (!is_key(priv ?? '') || !is_key(pub ?? '') || !is_key(psk ?? ''))
+				return { error: 'Schlüssel konnten nicht erzeugt werden (wireguard-tools installiert?)' };
+			c.set('network', p.id, 'public_key', pub);
+			c.set('network', p.id, 'private_key', priv);
+			c.set('network', p.id, 'preshared_key', psk);
+			c.save('network');
+			c.commit('network');
+			const warnings = [];
+			if (!p.disabled) {
+				const err = wg_remove_peer(st.interface, p.public_key) ?? wg_set_peer(st.interface, pub, psk, p.addresses);
+				if (err)
+					push(warnings, 'Gespeichert, aber nicht live übernommen: ' + err);
+			}
+			return { warnings: warnings };
+		}
+	},
+
 	peer_config: {
 		args: { id: 'id' },
 		call: function(req) {
@@ -574,7 +631,7 @@ const methods = {
 				return { error: 'Für diesen Client ist kein privater Schlüssel gespeichert (z. B. in LuCI ohne Schlüssel angelegt)' };
 			if (st.endpoint == '')
 				return { error: 'Bitte zuerst in den Einstellungen den Endpoint (DynDNS-Name oder IP) eintragen' };
-			return { name: p.name, config: client_config(st, srv, p) };
+			return { name: p.name, config: client_config(st, srv, p, home_nets(c, srv)) };
 		}
 	},
 

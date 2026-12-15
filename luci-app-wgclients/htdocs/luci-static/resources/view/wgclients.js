@@ -10,8 +10,9 @@
 // Backend: /usr/share/rpcd/ucode/luci.wgclients
 
 const callGet = rpc.declare({ object: 'luci.wgclients', method: 'get' });
-const callAdd = rpc.declare({ object: 'luci.wgclients', method: 'add_peer', params: [ 'name' ] });
-const callUpdate = rpc.declare({ object: 'luci.wgclients', method: 'update_peer', params: [ 'id', 'name', 'disabled' ] });
+const callAdd = rpc.declare({ object: 'luci.wgclients', method: 'add_peer', params: [ 'name', 'tunnel' ] });
+const callUpdate = rpc.declare({ object: 'luci.wgclients', method: 'update_peer', params: [ 'id', 'name', 'disabled', 'tunnel' ] });
+const callRekey = rpc.declare({ object: 'luci.wgclients', method: 'rekey_peer', params: [ 'id' ] });
 const callDelete = rpc.declare({ object: 'luci.wgclients', method: 'delete_peer', params: [ 'id' ] });
 const callConfig = rpc.declare({ object: 'luci.wgclients', method: 'peer_config', params: [ 'id' ] });
 const callSettings = rpc.declare({ object: 'luci.wgclients', method: 'save_settings',
@@ -58,6 +59,13 @@ function field(title, input, desc) {
 
 function textInput(name, value, placeholder) {
 	return E('input', { 'class': 'cbi-input-text', 'type': 'text', 'name': name, 'value': value ?? '', 'placeholder': placeholder ?? '' });
+}
+
+const TUNNEL_LABELS = { '': _('Standard'), all: _('Alles durch den Tunnel'), home: _('Nur Heimnetz') };
+
+function tunnelSelect(value) {
+	return E('select', { 'class': 'cbi-input-select' }, Object.keys(TUNNEL_LABELS).map((k) =>
+		E('option', { 'value': k, 'selected': k == value ? '' : null }, [ TUNNEL_LABELS[k] ])));
 }
 
 function dot(on) {
@@ -118,13 +126,14 @@ return view.extend({
 
 	addClient: function() {
 		const input = textInput('name', '', _('z. B. Handy, Laptop …'));
+		const tunnel = tunnelSelect('');
 		input.maxLength = 64;
 		const submit = () => {
 			const name = input.value.trim();
 			if (!name)
 				return input.focus();
 			ui.hideModal();
-			return callAdd(name).then(check).then((res) => this.refresh().then(() => {
+			return callAdd(name, tunnel.value).then(check).then((res) => this.refresh().then(() => {
 				const p = this.data.peers.find((x) => x.id == res.id);
 				if (p && this.data.settings.endpoint)
 					return this.showQR(p);
@@ -135,6 +144,7 @@ return view.extend({
 		input.addEventListener('keydown', (ev) => { if (ev.key == 'Enter') submit(); });
 		ui.showModal(_('Neuer Client'), [
 			field(_('Name'), input),
+			field(_('Tunnel'), tunnel, _('Was der Client über das VPN schickt. „Standard“ nimmt die Erlaubten Netze aus den Einstellungen.')),
 			E('div', { 'class': 'right' }, [
 				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Abbrechen')), ' ',
 				E('button', { 'class': 'btn cbi-button-positive', 'click': submit }, _('Anlegen'))
@@ -143,16 +153,37 @@ return view.extend({
 		input.focus();
 	},
 
-	renameClient: function(peer) {
+	editClient: function(peer) {
 		const input = textInput('name', peer.name);
+		const tunnel = tunnelSelect(peer.tunnel ?? '');
 		input.maxLength = 64;
 		const submit = () => {
+			const changed = tunnel.value != (peer.tunnel ?? '');
 			ui.hideModal();
-			return callUpdate(peer.id, input.value, undefined).then(check).then(() => this.refresh()).catch(() => {});
+			return callUpdate(peer.id, input.value, undefined, changed ? tunnel.value : undefined).then(check).then(() => {
+				if (changed && peer.has_config)
+					notify(_('Tunnel geändert: Den QR-Code auf dem Gerät neu scannen, damit die Änderung greift.'), 'warning');
+				return this.refresh();
+			}).catch(() => {});
+		};
+		const rekey = () => {
+			if (!confirm(_('Neuen Schlüssel für „%s“ erzeugen? Die bisherige Konfiguration auf dem Gerät funktioniert danach nicht mehr.').format(peer.name)))
+				return;
+			ui.hideModal();
+			return callRekey(peer.id).then(check).then(() => this.refresh()).then(() => {
+				notify(_('Neuer Schlüssel erzeugt. Bitte den QR-Code auf dem Gerät neu scannen.'));
+				const p = this.data.peers.find((x) => x.id == peer.id);
+				if (p && this.data.settings.endpoint)
+					return this.showQR(p);
+			}).catch(() => {});
 		};
 		input.addEventListener('keydown', (ev) => { if (ev.key == 'Enter') submit(); });
-		ui.showModal(_('Umbenennen'), [
+		ui.showModal(_('Client bearbeiten'), [
 			field(_('Name'), input),
+			field(_('Tunnel'), tunnel, _('Was der Client über das VPN schickt. „Standard“ nimmt die Erlaubten Netze aus den Einstellungen.')),
+			field(_('Schlüssel'), E('button', { 'class': 'btn cbi-button-negative', 'click': rekey }, _('Neuen Schlüssel erzeugen')),
+				peer.has_config ? _('Zum Beispiel wenn das Gerät verloren ging. Name und IP bleiben gleich.')
+				                : _('Für diesen Client ist kein privater Schlüssel gespeichert. Mit einem neuen Schlüssel gibt es auch einen QR-Code.')),
 			E('div', { 'class': 'right' }, [
 				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Abbrechen')), ' ',
 				E('button', { 'class': 'btn cbi-button-positive', 'click': submit }, _('Speichern'))
@@ -254,7 +285,8 @@ return view.extend({
 			const status = p.disabled ? _('deaktiviert') : (on ? _('online') : fmtAgo(d.now, p.last_handshake));
 			const dim = p.disabled ? 'opacity:.55' : '';
 			return E('tr', { 'class': 'tr' }, [
-				E('td', { 'class': 'td', 'style': dim, 'data-title': _('Name') }, [ dot(on), E('strong', {}, [ p.name ]) ]),
+				E('td', { 'class': 'td', 'style': dim, 'data-title': _('Name') }, [ dot(on), E('strong', {}, [ p.name ]),
+					p.tunnel ? E('small', { 'style': 'display:block;opacity:.7;margin-left:1.1em' }, [ TUNNEL_LABELS[p.tunnel] ?? '' ]) : '' ]),
 				E('td', { 'class': 'td', 'style': dim, 'data-title': _('Adresse') }, [ p.addresses.join(', ') ]),
 				E('td', { 'class': 'td', 'style': dim, 'data-title': _('Status') }, [
 					status,
@@ -269,7 +301,7 @@ return view.extend({
 					}, _('QR-Code')), ' ',
 					E('button', { 'class': 'btn cbi-button', 'click': ui.createHandlerFn(this, 'toggleClient', p) },
 						p.disabled ? _('Aktivieren') : _('Deaktivieren')), ' ',
-					E('button', { 'class': 'btn cbi-button', 'click': ui.createHandlerFn(this, 'renameClient', p) }, _('Umbenennen')), ' ',
+					E('button', { 'class': 'btn cbi-button', 'click': ui.createHandlerFn(this, 'editClient', p) }, _('Bearbeiten')), ' ',
 					E('button', { 'class': 'btn cbi-button cbi-button-negative', 'click': ui.createHandlerFn(this, 'deleteClient', p) }, _('Löschen'))
 				]))
 			]);
