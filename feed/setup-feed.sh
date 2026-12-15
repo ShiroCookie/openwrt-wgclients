@@ -1,6 +1,6 @@
 #!/bin/sh
 # Paketquelle für luci-app-wgclients einrichten (OpenWrt 25.12, apk).
-# Aufruf: wget -qO- https://shirocookie.github.io/openwrt-wgclients/setup-feed.sh | sh
+# Aufruf: wget -O /tmp/setup-feed.sh https://shirocookie.github.io/openwrt-wgclients/setup-feed.sh && sh /tmp/setup-feed.sh
 set -e
 URL=https://shirocookie.github.io/openwrt-wgclients
 KEY=/etc/apk/keys/wgclients.pem

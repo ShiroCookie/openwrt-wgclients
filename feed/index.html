@@ -5,7 +5,7 @@
 <body>
 <h1>luci-app-wgclients</h1>
 <p>apk-Paketquelle für OpenWrt 25.12. Einrichten und installieren per SSH auf dem Router:</p>
-<pre>wget -qO- https://shirocookie.github.io/openwrt-wgclients/setup-feed.sh | sh</pre>
+<pre>wget -O /tmp/setup-feed.sh https://shirocookie.github.io/openwrt-wgclients/setup-feed.sh && sh /tmp/setup-feed.sh</pre>
 <p>Updates:</p>
 <pre>apk update &amp;&amp; apk upgrade luci-app-wgclients</pre>
 <p>Quellcode: <a href="https://github.com/ShiroCookie/openwrt-wgclients">github.com/ShiroCookie/openwrt-wgclients</a></p>

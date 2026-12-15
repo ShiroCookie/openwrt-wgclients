@@ -15,7 +15,7 @@ Das Paket ist architekturunabhängig (`noarch`) und läuft auf jedem OpenWrt 25.
 Per SSH auf dem Router:
 
 ```bash
-wget -qO- https://shirocookie.github.io/openwrt-wgclients/setup-feed.sh | sh
+wget -O /tmp/setup-feed.sh https://shirocookie.github.io/openwrt-wgclients/setup-feed.sh && sh /tmp/setup-feed.sh
 ```
 
 Das Skript legt den öffentlichen Schlüssel nach `/etc/apk/keys/wgclients.pem`, trägt die Quelle in `/etc/apk/repositories.d/customfeeds.list` ein, sichert beides über `/etc/sysupgrade.conf` und installiert das Paket. Für Attended Sysupgrade trägt es das Paket bei owut unter `remove` ein (der ASU-Server kennt es nicht) und ergänzt `/etc/rc.local` um eine Zeile, die es nach dem Upgrade automatisch neu installiert. Updates danach:
