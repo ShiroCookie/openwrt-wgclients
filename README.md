@@ -18,7 +18,7 @@ Per SSH auf dem Router:
 wget -qO- https://shirocookie.github.io/openwrt-wgclients/setup-feed.sh | sh
 ```
 
-Das Skript legt den öffentlichen Schlüssel nach `/etc/apk/keys/wgclients.pem`, trägt die Quelle in `/etc/apk/repositories.d/customfeeds.list` ein, sichert beides über `/etc/sysupgrade.conf` und installiert das Paket. Updates danach:
+Das Skript legt den öffentlichen Schlüssel nach `/etc/apk/keys/wgclients.pem`, trägt die Quelle in `/etc/apk/repositories.d/customfeeds.list` ein, sichert beides über `/etc/sysupgrade.conf` und installiert das Paket. Für Attended Sysupgrade trägt es das Paket bei owut unter `remove` ein (der ASU-Server kennt es nicht) und ergänzt `/etc/rc.local` um eine Zeile, die es nach dem Upgrade automatisch neu installiert. Updates danach:
 
 ```bash
 apk update && apk upgrade luci-app-wgclients
