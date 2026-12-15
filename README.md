@@ -10,7 +10,30 @@ Baut `luci-app-wgclients` als echtes OpenWrt-25.12-Paket (`.apk`). Gebaut wird m
 
 Das Paket ist architekturunabhängig (`noarch`) und läuft auf jedem OpenWrt 25.12, also auch auf dem MT6000.
 
-## Installieren
+## Installieren über die Paketquelle (empfohlen)
+
+Per SSH auf dem Router:
+
+```bash
+wget -qO- https://shirocookie.github.io/openwrt-wgclients/setup-feed.sh | sh
+```
+
+Das Skript legt den öffentlichen Schlüssel nach `/etc/apk/keys/wgclients.pem`, trägt die Quelle in `/etc/apk/repositories.d/customfeeds.list` ein, sichert beides über `/etc/sysupgrade.conf` und installiert das Paket. Updates danach:
+
+```bash
+apk update && apk upgrade luci-app-wgclients
+```
+
+### Einmalige Einrichtung im Repo
+
+1. Signierschlüssel erzeugen (ECDSA P-256):
+   ```bash
+   openssl ecparam -name prime256v1 -genkey -noout -out private-key.pem
+   ```
+2. Inhalt von `private-key.pem` unter *Settings → Secrets and variables → Actions* als Secret `APK_PRIVATE_KEY` speichern.
+3. Unter *Settings → Pages* als Quelle *Deploy from a branch*, Branch `gh-pages`, Ordner `/ (root)` wählen. Der Branch entsteht beim ersten Build mit Schlüssel.
+
+## Installieren per Hand
 
 ```bash
 scp -O luci-app-wgclients-*.apk root@192.168.1.1:/tmp/
