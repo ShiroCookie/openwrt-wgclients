@@ -115,9 +115,9 @@ return view.extend({
 		});
 	},
 
-	// Run a backend call, show errors/warnings, then reload the data.
+	// Run a backend call, show errors/warnings, reload the data, then run `after`.
 	act: function(call, after) {
-		return call.then(check).then((res) => { if (after) after(res); return this.refresh(); }).catch(() => {});
+		return call.then(check).then((res) => this.refresh().then(() => after?.(res))).catch(() => {});
 	},
 
 	// After a refresh: show the QR code of a client, if an endpoint is set.
@@ -161,11 +161,11 @@ return view.extend({
 			if (!name)
 				return input.focus();
 			ui.hideModal();
-			return callAdd(name, tunnel.value).then(check).then((res) => this.refresh().then(() => {
+			return this.act(callAdd(name, tunnel.value), (res) => {
 				if (!this.data.settings.endpoint)
 					notify(_('Client angelegt. Für den QR-Code bitte zuerst den Endpoint in den Einstellungen eintragen.'), 'warning');
 				return this.showQRById(res.id);
-			})).catch(() => {});
+			});
 		};
 		const input = nameInput('', _('z. B. Handy, Laptop …'), submit);
 		ui.showModal(_('Neuer Client'), [
@@ -191,18 +191,21 @@ return view.extend({
 			if (!confirm(_('Neuen Schlüssel für „%s“ erzeugen? Die bisherige Konfiguration auf dem Gerät funktioniert danach nicht mehr.').format(peer.name)))
 				return;
 			ui.hideModal();
-			return callRekey(peer.id).then(check).then(() => this.refresh()).then(() => {
+			return this.act(callRekey(peer.id), () => {
 				notify(_('Neuer Schlüssel erzeugt. Bitte den QR-Code auf dem Gerät neu scannen.'));
 				return this.showQRById(peer.id);
-			}).catch(() => {});
+			});
 		};
 		ui.showModal(_('Client bearbeiten'), [
 			field(_('Name'), input),
-			peer.site ? E('p', { 'class': 'alert-message' }, _('Dieser Peer ist eine Standort-Kopplung (fester Endpoint oder ganze Netze). Tunnel-Modus und Schlüssel werden auf dem anderen Router eingestellt, daher lässt sich hier nur der Name ändern.')) : '',
-			peer.site ? '' : field(_('Tunnel'), tunnel, TUNNEL_HELP),
-			peer.site ? '' : field(_('Schlüssel'), E('button', { 'class': 'btn cbi-button-negative', 'click': rekey }, _('Neuen Schlüssel erzeugen')),
-				peer.has_config ? _('Zum Beispiel wenn das Gerät verloren ging. Name und IP bleiben gleich.')
-				                : _('Für diesen Client ist kein privater Schlüssel gespeichert. Mit einem neuen Schlüssel gibt es auch einen QR-Code.')),
+			...(peer.site ? [
+				E('p', { 'class': 'alert-message' }, _('Dieser Peer ist eine Standort-Kopplung (er bekommt Netze außerhalb des VPN geroutet). Tunnel-Modus und Schlüssel werden auf dem anderen Router eingestellt, daher lässt sich hier nur der Name ändern.'))
+			] : [
+				field(_('Tunnel'), tunnel, TUNNEL_HELP),
+				field(_('Schlüssel'), E('button', { 'class': 'btn cbi-button-negative', 'click': rekey }, _('Neuen Schlüssel erzeugen')),
+					peer.has_config ? _('Zum Beispiel wenn das Gerät verloren ging. Name und IP bleiben gleich.')
+					                : _('Für diesen Client ist kein privater Schlüssel gespeichert. Mit einem neuen Schlüssel gibt es auch einen QR-Code.'))
+			]),
 			modalActions(_('Speichern'), 'cbi-button-positive', submit)
 		]);
 		input.focus();
@@ -292,13 +295,14 @@ return view.extend({
 		const online = d.peers.filter((p) => !p.disabled && p.last_handshake && d.now - p.last_handshake < ONLINE_SECS).length;
 
 		const rows = d.peers.map((p) => {
+			const sub = p.site ? _('Standort-Kopplung') : (p.tunnel ? TUNNEL_LABELS[p.tunnel] ?? '' : null);
+			const qr = p.has_config && !p.site;
 			const on = !p.disabled && p.last_handshake && d.now - p.last_handshake < ONLINE_SECS;
 			const status = p.disabled ? _('deaktiviert') : (on ? _('online') : fmtAgo(d.now, p.last_handshake));
 			const dim = p.disabled ? 'opacity:.55' : '';
 			return E('tr', { 'class': 'tr' }, [
 				E('td', { 'class': 'td', 'style': dim, 'data-title': _('Name') }, [ dot(on), E('strong', {}, [ p.name ]),
-					p.site ? E('small', { 'style': 'display:block;opacity:.7;margin-left:1.1em' }, _('Standort-Kopplung'))
-					       : (p.tunnel ? E('small', { 'style': 'display:block;opacity:.7;margin-left:1.1em' }, [ TUNNEL_LABELS[p.tunnel] ?? '' ]) : '') ]),
+					sub != null ? E('small', { 'style': 'display:block;opacity:.7;margin-left:1.1em' }, [ sub ]) : '' ]),
 				E('td', { 'class': 'td', 'style': dim, 'data-title': _('Adresse') }, [ p.addresses.join(', ') ]),
 				E('td', { 'class': 'td', 'style': dim, 'data-title': _('Status') }, [
 					status,
@@ -307,8 +311,8 @@ return view.extend({
 				E('td', { 'class': 'td', 'style': dim, 'data-title': _('Traffic') }, (p.rx || p.tx) ? '↓ %s  ↑ %s'.format(fmtBytes(p.tx), fmtBytes(p.rx)) : '–'),
 				E('td', { 'class': 'td cbi-section-actions' }, E('div', {}, [
 					E('button', {
-						'class': 'btn cbi-button cbi-button-action', 'disabled': p.has_config ? null : '',
-						'title': p.has_config ? _('QR-Code und Konfiguration') : _('Kein privater Schlüssel gespeichert'),
+						'class': 'btn cbi-button cbi-button-action', 'disabled': qr ? null : '',
+						'title': qr ? _('QR-Code und Konfiguration') : (p.site ? _('Standort-Kopplung: wird auf dem anderen Router eingerichtet') : _('Kein privater Schlüssel gespeichert')),
 						'click': ui.createHandlerFn(this, 'showQR', p)
 					}, _('QR-Code')), ' ',
 					E('button', { 'class': 'btn cbi-button', 'click': ui.createHandlerFn(this, 'toggleClient', p) },
