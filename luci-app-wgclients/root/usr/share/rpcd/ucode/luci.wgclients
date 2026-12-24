@@ -92,6 +92,20 @@ function host_addr(s) {
 	return a ? arrtoip(a) : null;
 }
 
+// UCI value(s) -> list of nets; netifd also accepts several nets in one option.
+function nets(v) {
+	const r = [];
+	for (let x in arr(v))
+		for (let n in split(trim(x), /[ ,]+/))
+			if (n != '')
+				push(r, n);
+	return r;
+}
+
+function in_net(a, pf) {
+	return length(a) == length(pf.addr) && arrtoip(masked(a, pf.bits)) == arrtoip(masked(pf.addr, pf.bits));
+}
+
 function valid_net(s) {
 	return parse_prefix(trim(s)) != null;
 }
@@ -109,7 +123,7 @@ function wg_info(c, iface) {
 	c.foreach('network', 'wireguard_' + iface, function(p) {
 		if (p.endpoint_host)
 			info.endpoints = true;
-		for (let n in arr(p.allowed_ips))
+		for (let n in nets(p.allowed_ips))
 			if (n == '0.0.0.0/0' || n == '::/0')
 				info.default_route = true;
 	});
@@ -170,6 +184,14 @@ function load_settings(c) {
 	return st;
 }
 
+// rpcd keeps this plugin loaded, so the page's 5 s polling does not fork `wg pubkey` each time
+const PUBKEYS = {};
+
+function pubkey(priv) {
+	PUBKEYS[priv] ??= run(`echo ${sq(priv)} | ${WG} pubkey`);
+	return PUBKEYS[priv] ?? '';
+}
+
 function load_server(c, iface) {
 	c.load('network');
 	const s = c.get_all('network', iface);
@@ -185,8 +207,21 @@ function load_server(c, iface) {
 	srv.addresses = arr(s.addresses);
 	srv.private_key = s.private_key ?? '';
 	if (is_key(srv.private_key))
-		srv.public_key = run(`echo ${sq(srv.private_key)} | ${WG} pubkey`) ?? '';
+		srv.public_key = pubkey(srv.private_key);
 	return srv;
+}
+
+// Peer of a site-to-site link (another router), not a phone/laptop:
+// fixed endpoint or networks instead of single addresses.
+function is_site_peer(s) {
+	if (s.endpoint_host)
+		return true;
+	for (let n in nets(s.allowed_ips)) {
+		const pf = parse_prefix(n);
+		if (pf && pf.bits < length(pf.addr) * 8)
+			return true;
+	}
+	return false;
 }
 
 function load_peers(c, iface) {
@@ -199,9 +234,10 @@ function load_peers(c, iface) {
 			public_key: s.public_key ?? '',
 			private_key: s.private_key ?? '',
 			psk: s.preshared_key ?? '',
-			addresses: arr(s.allowed_ips),
+			addresses: nets(s.allowed_ips),
 			disabled: s.disabled == '1',
 			tunnel: s.wgclients_tunnel ?? '',
+			site: is_site_peer(s),
 			has_config: is_key(s.private_key)
 		});
 	});
@@ -237,7 +273,7 @@ function wg_status(iface) {
 function gen_keys() {
 	const priv = run(`${WG} genkey`);
 	const psk = run(`${WG} genpsk`);
-	const pub = priv ? run(`echo ${sq(priv)} | ${WG} pubkey`) : null;
+	const pub = priv ? run(`echo ${sq(priv)} | ${WG} pubkey`) : null;  // not cached: client keys are new
 	return (is_key(priv) && is_key(pub) && is_key(psk)) ? { priv, pub, psk } : null;
 }
 
@@ -297,11 +333,20 @@ function next_addresses(srv, peers) {
 	}
 	if (!v4)
 		return { error: 'Das Interface hat keine IPv4-Adresse mit Präfix (z. B. 10.8.0.1/24)' };
+	// whole networks routed to a peer (site-to-site) inside the VPN subnet
+	const taken = [];
+	for (let p in peers)
+		for (let a in p.addresses) {
+			const pf = parse_prefix(a);
+			if (pf && length(pf.addr) == 4 && pf.bits < 32 && pf.bits >= v4.bits && in_net(pf.addr, v4))
+				push(taken, pf);
+		}
 	const base = masked(v4.addr, v4.bits);
 	const size = 1 << (32 - v4.bits);
 	for (let off = 1; off < size - 1; off++) {
-		const ip = arrtoip(add_offset(base, off));
-		if (used[ip])
+		const a4 = add_offset(base, off);
+		const ip = arrtoip(a4);
+		if (used[ip] || length(filter(taken, (pf) => in_net(a4, pf))))
 			continue;
 		const res = [ ip + '/32' ];
 		if (v6) {
@@ -391,6 +436,17 @@ function valid_port(p) {
 	return match(`${p}`, /^[0-9]{1,5}$/) && +p >= 1 && +p <= 65535;
 }
 
+// host name, IPv4 or IPv6 (bare or in brackets), each optionally with :port
+function valid_endpoint(ep) {
+	let m = match(ep, /^\[([0-9A-Fa-f:.]+)\](:([0-9]+))?$/);
+	if (m)
+		return length(iptoarr(m[1]) ?? []) == 16 && (m[3] == null || valid_port(m[3]));
+	if (length(iptoarr(ep) ?? []) == 16)
+		return true;
+	m = match(ep, /^([A-Za-z0-9.-]+)(:([0-9]+))?$/);
+	return m != null && !match(m[1], /^[.-]|[.-]$|\.\./) && (m[3] == null || valid_port(m[3]));
+}
+
 /* ---- firewall setup ---- */
 
 function setup_firewall(c, iface, port, masq6) {
@@ -455,7 +511,7 @@ function port_open(c, port) {
 	c.load('firewall');
 	let open = false;
 	c.foreach('firewall', 'rule', function(s) {
-		if (s.enabled == '0' || s.src != 'wan' || s.target != 'ACCEPT' || s.dest)
+		if (s.enabled == '0' || (s.src != 'wan' && s.src != '*') || s.target != 'ACCEPT' || s.dest)
 			return;
 		const proto = join(' ', arr(s.proto ?? 'tcp udp'));
 		if (!match(proto, /udp|all/))
@@ -651,7 +707,7 @@ const methods = {
 			const v = {};
 			for (let k in [ 'endpoint', 'port', 'dns', 'allowed_ips', 'keepalive', 'mtu' ])
 				v[k] = trim(`${a[k] ?? ''}`);
-			if (v.endpoint != '' && (index(v.endpoint, '://') >= 0 || match(v.endpoint, /[[:space:]\/]/)))
+			if (v.endpoint != '' && !valid_endpoint(v.endpoint))
 				return { error: 'Endpoint bitte nur als Name oder IP angeben, optional mit :Port (z. B. vpn.example.com:51820)' };
 			if (v.keepalive != '' && !match(v.keepalive, /^[0-9]{1,5}$/))
 				return { error: 'Keepalive muss eine Zahl sein' };
@@ -660,6 +716,8 @@ const methods = {
 			for (let n in split(v.allowed_ips, /[, ]+/))
 				if (n != '' && !valid_net(n))
 					return { error: `Ungültiges Netz in AllowedIPs: ${n}` };
+			if (v.port != '' && !valid_port(v.port))
+				return { error: 'Ungültiger Port' };
 			const c = uc();
 			for (let k in [ 'endpoint', 'dns', 'allowed_ips', 'keepalive', 'mtu' ]) {
 				if (v[k] == '')
@@ -673,8 +731,6 @@ const methods = {
 			const st = load_settings(c);
 			const srv = load_server(c, st.interface);
 			if (srv.exists && v.port != '' && v.port != srv.port) {
-				if (!valid_port(v.port))
-					return { error: 'Ungültiger Port' };
 				c.set('network', st.interface, 'listen_port', v.port);
 				commit(c, 'network');
 				c.load('firewall');

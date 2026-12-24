@@ -198,8 +198,9 @@ return view.extend({
 		};
 		ui.showModal(_('Client bearbeiten'), [
 			field(_('Name'), input),
-			field(_('Tunnel'), tunnel, TUNNEL_HELP),
-			field(_('Schlüssel'), E('button', { 'class': 'btn cbi-button-negative', 'click': rekey }, _('Neuen Schlüssel erzeugen')),
+			peer.site ? E('p', { 'class': 'alert-message' }, _('Dieser Peer ist eine Standort-Kopplung (fester Endpoint oder ganze Netze). Tunnel-Modus und Schlüssel werden auf dem anderen Router eingestellt, daher lässt sich hier nur der Name ändern.')) : '',
+			peer.site ? '' : field(_('Tunnel'), tunnel, TUNNEL_HELP),
+			peer.site ? '' : field(_('Schlüssel'), E('button', { 'class': 'btn cbi-button-negative', 'click': rekey }, _('Neuen Schlüssel erzeugen')),
 				peer.has_config ? _('Zum Beispiel wenn das Gerät verloren ging. Name und IP bleiben gleich.')
 				                : _('Für diesen Client ist kein privater Schlüssel gespeichert. Mit einem neuen Schlüssel gibt es auch einen QR-Code.')),
 			modalActions(_('Speichern'), 'cbi-button-positive', submit)
@@ -209,7 +210,8 @@ return view.extend({
 
 	deleteClient: function(peer) {
 		ui.showModal(_('„%h“ löschen?').format(peer.name), [
-			E('p', _('Der Client kann sich danach nicht mehr verbinden. Das lässt sich nicht rückgängig machen.')),
+			E('p', peer.site ? _('Achtung: Das ist eine Standort-Kopplung zu einem anderen Router. Die Verbindung dorthin bricht ab. Das lässt sich nicht rückgängig machen.')
+			                 : _('Der Client kann sich danach nicht mehr verbinden. Das lässt sich nicht rückgängig machen.')),
 			modalActions(_('Löschen'), 'cbi-button-negative', () => {
 				ui.hideModal();
 				return this.act(callDelete(peer.id));
@@ -295,7 +297,8 @@ return view.extend({
 			const dim = p.disabled ? 'opacity:.55' : '';
 			return E('tr', { 'class': 'tr' }, [
 				E('td', { 'class': 'td', 'style': dim, 'data-title': _('Name') }, [ dot(on), E('strong', {}, [ p.name ]),
-					p.tunnel ? E('small', { 'style': 'display:block;opacity:.7;margin-left:1.1em' }, [ TUNNEL_LABELS[p.tunnel] ?? '' ]) : '' ]),
+					p.site ? E('small', { 'style': 'display:block;opacity:.7;margin-left:1.1em' }, _('Standort-Kopplung'))
+					       : (p.tunnel ? E('small', { 'style': 'display:block;opacity:.7;margin-left:1.1em' }, [ TUNNEL_LABELS[p.tunnel] ?? '' ]) : '') ]),
 				E('td', { 'class': 'td', 'style': dim, 'data-title': _('Adresse') }, [ p.addresses.join(', ') ]),
 				E('td', { 'class': 'td', 'style': dim, 'data-title': _('Status') }, [
 					status,
