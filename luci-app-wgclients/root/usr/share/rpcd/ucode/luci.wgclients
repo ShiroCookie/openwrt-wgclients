@@ -8,6 +8,7 @@ import { cursor } from 'uci';
 import { popen, readfile, writefile, stat } from 'fs';
 
 const CONFDIR = getenv('WGC_CONFDIR');   // only for testing
+const CONFPATH = CONFDIR ?? '/etc/config';
 const WG = getenv('WGC_WG') ?? 'wg';      // only for testing
 const RULE_NAME = 'Allow-WireGuard-wgclients';
 const KEY_RE = /^[A-Za-z0-9+\/]{43}=$/;
@@ -34,7 +35,7 @@ function arr(v) {
 }
 
 function ensure_config() {
-	const p = (CONFDIR ?? '/etc/config') + '/wgclients';
+	const p = CONFPATH + '/wgclients';
 	if (!stat(p))
 		writefile(p, "config wgclients 'main'\n");
 }
@@ -42,6 +43,11 @@ function ensure_config() {
 function uc() {
 	ensure_config();
 	return CONFDIR ? cursor(CONFDIR, CONFDIR + '/.delta') : cursor();
+}
+
+function commit(c, pkg) {
+	c.save(pkg);
+	c.commit(pkg);
 }
 
 /* ---- IP helpers ---- */
@@ -76,6 +82,10 @@ function add_offset(a, off) {
 	return r;
 }
 
+function net_str(pf) {
+	return `${arrtoip(masked(pf.addr, pf.bits))}/${pf.bits}`;
+}
+
 function host_addr(s) {
 	const m = match(s ?? '', /^([^\/]+)/);
 	const a = m ? iptoarr(m[1]) : null;
@@ -105,10 +115,6 @@ function wg_info(c, iface) {
 	});
 	info.outgoing = info.port == '' && info.endpoints;
 	return info;
-}
-
-function is_outgoing(c, iface) {
-	return wg_info(c, iface).outgoing;
 }
 
 function wg_interfaces(c) {
@@ -172,7 +178,7 @@ function load_server(c, iface) {
 		return srv;
 	if (s.proto != 'wireguard')
 		return { ...srv, error: `Interface ${iface} existiert, ist aber kein WireGuard-Interface` };
-	if (is_outgoing(c, iface))
+	if (wg_info(c, iface).outgoing)
 		return { ...srv, error: `Interface ${iface} ist ein ausgehender Tunnel (kein Listen-Port, Peer mit festem Endpoint) und wird von dieser App nicht verändert. Bitte oben das Server-Interface auswählen.` };
 	srv.exists = true;
 	srv.port = s.listen_port ?? '';
@@ -196,7 +202,7 @@ function load_peers(c, iface) {
 			addresses: arr(s.allowed_ips),
 			disabled: s.disabled == '1',
 			tunnel: s.wgclients_tunnel ?? '',
-			has_config: is_key(s.private_key ?? '') ? true : false
+			has_config: is_key(s.private_key)
 		});
 	});
 	return peers;
@@ -227,6 +233,22 @@ function wg_status(iface) {
 	return res;
 }
 
+// New client key set, or null if wireguard-tools fail.
+function gen_keys() {
+	const priv = run(`${WG} genkey`);
+	const psk = run(`${WG} genpsk`);
+	const pub = priv ? run(`echo ${sq(priv)} | ${WG} pubkey`) : null;
+	return (is_key(priv) && is_key(pub) && is_key(psk)) ? { priv, pub, psk } : null;
+}
+
+const KEYGEN_ERROR = 'Schlüssel konnten nicht erzeugt werden (wireguard-tools installiert?)';
+
+function set_keys(c, id, k) {
+	c.set('network', id, 'public_key', k.pub);
+	c.set('network', id, 'private_key', k.priv);
+	c.set('network', id, 'preshared_key', k.psk);
+}
+
 /* ---- live apply ---- */
 
 function wg_set_peer(iface, pub, psk, addrs) {
@@ -244,6 +266,10 @@ function wg_set_peer(iface, pub, psk, addrs) {
 		return 'wg nicht gefunden';
 	p.write(psk + '\n');
 	return (p.close() == 0) ? null : 'wg set fehlgeschlagen (Interface aktiv?)';
+}
+
+function live_warn(err, what) {
+	return err ? [ `${what ?? 'Gespeichert'}, aber nicht live übernommen: ${err}` ] : [];
 }
 
 function wg_remove_peer(iface, pub) {
@@ -351,12 +377,12 @@ function home_nets(c, srv) {
 			pf = { addr: iptoarr(a), bits: bits };
 		}
 		if (pf)
-			push(nets, `${arrtoip(masked(pf.addr, pf.bits))}/${pf.bits}`);
+			push(nets, net_str(pf));
 	}
 	for (let a in srv.addresses) {
 		const pf = parse_prefix(a);
 		if (pf)
-			push(nets, `${arrtoip(masked(pf.addr, pf.bits))}/${pf.bits}`);
+			push(nets, net_str(pf));
 	}
 	return nets;
 }
@@ -408,13 +434,16 @@ function setup_firewall(c, iface, port, masq6) {
 	}
 	if (masq6 && wan)
 		c.set('firewall', wan, 'masq6', '1');
-	c.save('firewall');
-	c.commit('firewall');
+	commit(c, 'firewall');
 	return null;
 }
 
 function sys_warn(cmd, what) {
-	return (system(cmd + ' >/dev/null 2>&1') == 0) ? [] : [ `${what} fehlgeschlagen` ];
+	return (system(cmd + ' >/dev/null 2>&1') == 0) ? [] : [ `${what ?? cmd} fehlgeschlagen` ];
+}
+
+function fw_reload() {
+	return sys_warn('/etc/init.d/firewall reload', 'Firewall neu laden');
 }
 
 /* ---- diagnostics ---- */
@@ -443,7 +472,7 @@ function port_open(c, port) {
 // Hostname from an enabled DDNS service, as endpoint suggestion.
 function ddns_hint(c) {
 	let host = '';
-	if (!stat((CONFDIR ?? '/etc/config') + '/ddns'))
+	if (!stat(CONFPATH + '/ddns'))
 		return host;
 	c.load('ddns');
 	c.foreach('ddns', 'service', function(s) {
@@ -454,6 +483,25 @@ function ddns_hint(c) {
 }
 
 /* ---- ubus methods ---- */
+
+// Cursor, settings and the managed server interface; error if it is not usable.
+function open_server() {
+	const c = uc();
+	const st = load_settings(c);
+	const srv = load_server(c, st.interface);
+	if (!srv.exists)
+		return { error: srv.error ?? `Interface ${st.interface} ist noch nicht eingerichtet` };
+	return { c, st, srv };
+}
+
+// As open_server, plus the client with the given section id.
+function open_peer(id) {
+	const o = open_server();
+	if (o.error)
+		return o;
+	o.p = find_peer(o.c, o.st.interface, id);
+	return o.p ? o : { error: 'Client nicht gefunden' };
+}
 
 const methods = {
 	get: {
@@ -479,7 +527,7 @@ const methods = {
 			delete srv.private_key;
 			return { settings: st, server: srv, peers: peers, home_nets: home_nets(c, srv), now: time(),
 			         port_open: srv.exists ? port_open(c, srv.port) : true, ddns_hint: ddns_hint(c),
-			         interfaces: wg_interfaces(c), interface_auto: c.get('wgclients', 'main', 'interface') == null };
+			         interfaces: wg_interfaces(c) };
 		}
 	},
 
@@ -492,46 +540,34 @@ const methods = {
 			const tunnel = req.args?.tunnel ?? '';
 			if (!TUNNELS[tunnel])
 				return { error: 'Ungültiger Tunnel-Modus' };
-			const c = uc();
-			const st = load_settings(c);
-			const srv = load_server(c, st.interface);
-			if (!srv.exists)
-				return { error: srv.error ?? `Interface ${st.interface} ist noch nicht eingerichtet` };
+			const o = open_server();
+			if (o.error)
+				return o;
+			const { c, st, srv } = o;
 			const na = next_addresses(srv, load_peers(c, st.interface));
 			if (na.error)
 				return { error: na.error };
-			const priv = run(`${WG} genkey`);
-			const psk = run(`${WG} genpsk`);
-			const pub = priv ? run(`echo ${sq(priv)} | ${WG} pubkey`) : null;
-			if (!is_key(priv ?? '') || !is_key(pub ?? '') || !is_key(psk ?? ''))
-				return { error: 'Schlüssel konnten nicht erzeugt werden (wireguard-tools installiert?)' };
+			const k = gen_keys();
+			if (!k)
+				return { error: KEYGEN_ERROR };
 			const id = c.add('network', 'wireguard_' + st.interface);
 			c.set('network', id, 'description', name);
-			c.set('network', id, 'public_key', pub);
-			c.set('network', id, 'private_key', priv);
-			c.set('network', id, 'preshared_key', psk);
+			set_keys(c, id, k);
 			c.set('network', id, 'allowed_ips', na.addresses);
 			if (tunnel != '')
 				c.set('network', id, 'wgclients_tunnel', tunnel);
-			c.save('network');
-			c.commit('network');
-			const err = wg_set_peer(st.interface, pub, psk, na.addresses);
-			return { id: id, warnings: err ? [ 'Gespeichert, aber nicht live übernommen: ' + err ] : [] };
+			commit(c, 'network');
+			return { id: id, warnings: live_warn(wg_set_peer(st.interface, k.pub, k.psk, na.addresses)) };
 		}
 	},
 
 	update_peer: {
 		args: { id: 'id', name: 'name', disabled: false, tunnel: 'tunnel' },
 		call: function(req) {
-			const c = uc();
-			const st = load_settings(c);
-			const srv = load_server(c, st.interface);
-			if (!srv.exists)
-				return { error: srv.error ?? `Interface ${st.interface} ist noch nicht eingerichtet` };
-			const p = find_peer(c, st.interface, req.args?.id);
-			if (!p)
-				return { error: 'Client nicht gefunden' };
-			const warnings = [];
+			const o = open_peer(req.args?.id);
+			if (o.error)
+				return o;
+			const { c, st, srv, p } = o;
 			if (req.args.name != null) {
 				const name = clean_name(req.args.name);
 				if (!name)
@@ -554,79 +590,52 @@ const methods = {
 				else
 					c.delete('network', p.id, 'disabled');
 			}
-			c.save('network');
-			c.commit('network');
-			if (dis != null && !!dis != p.disabled) {
-				const err = dis ? wg_remove_peer(st.interface, p.public_key)
-				                : wg_set_peer(st.interface, p.public_key, p.psk, p.addresses);
-				if (err)
-					push(warnings, 'Gespeichert, aber nicht live übernommen: ' + err);
-			}
-			return { warnings: warnings };
+			commit(c, 'network');
+			if (dis == null || !!dis == p.disabled)
+				return { warnings: [] };
+			return { warnings: live_warn(dis ? wg_remove_peer(st.interface, p.public_key)
+			                                 : wg_set_peer(st.interface, p.public_key, p.psk, p.addresses)) };
 		}
 	},
 
 	delete_peer: {
 		args: { id: 'id' },
 		call: function(req) {
-			const c = uc();
-			const st = load_settings(c);
-			const srv = load_server(c, st.interface);
-			if (!srv.exists)
-				return { error: srv.error ?? `Interface ${st.interface} ist noch nicht eingerichtet` };
-			const p = find_peer(c, st.interface, req.args?.id);
-			if (!p)
-				return { error: 'Client nicht gefunden' };
+			const o = open_peer(req.args?.id);
+			if (o.error)
+				return o;
+			const { c, st, srv, p } = o;
 			c.delete('network', p.id);
-			c.save('network');
-			c.commit('network');
-			const err = wg_remove_peer(st.interface, p.public_key);
-			return { warnings: err ? [ 'Gelöscht, aber nicht live übernommen: ' + err ] : [] };
+			commit(c, 'network');
+			return { warnings: live_warn(wg_remove_peer(st.interface, p.public_key), 'Gelöscht') };
 		}
 	},
 
 	rekey_peer: {
 		args: { id: 'id' },
 		call: function(req) {
-			const c = uc();
-			const st = load_settings(c);
-			const srv = load_server(c, st.interface);
-			if (!srv.exists)
-				return { error: srv.error ?? `Interface ${st.interface} ist noch nicht eingerichtet` };
-			const p = find_peer(c, st.interface, req.args?.id);
-			if (!p)
-				return { error: 'Client nicht gefunden' };
-			const priv = run(`${WG} genkey`);
-			const psk = run(`${WG} genpsk`);
-			const pub = priv ? run(`echo ${sq(priv)} | ${WG} pubkey`) : null;
-			if (!is_key(priv ?? '') || !is_key(pub ?? '') || !is_key(psk ?? ''))
-				return { error: 'Schlüssel konnten nicht erzeugt werden (wireguard-tools installiert?)' };
-			c.set('network', p.id, 'public_key', pub);
-			c.set('network', p.id, 'private_key', priv);
-			c.set('network', p.id, 'preshared_key', psk);
-			c.save('network');
-			c.commit('network');
-			const warnings = [];
-			if (!p.disabled) {
-				const err = wg_remove_peer(st.interface, p.public_key) ?? wg_set_peer(st.interface, pub, psk, p.addresses);
-				if (err)
-					push(warnings, 'Gespeichert, aber nicht live übernommen: ' + err);
-			}
-			return { warnings: warnings };
+			const o = open_peer(req.args?.id);
+			if (o.error)
+				return o;
+			const { c, st, srv, p } = o;
+			const k = gen_keys();
+			if (!k)
+				return { error: KEYGEN_ERROR };
+			set_keys(c, p.id, k);
+			commit(c, 'network');
+			if (p.disabled)
+				return { warnings: [] };
+			return { warnings: live_warn(wg_remove_peer(st.interface, p.public_key) ?? wg_set_peer(st.interface, k.pub, k.psk, p.addresses)) };
 		}
 	},
 
 	peer_config: {
 		args: { id: 'id' },
 		call: function(req) {
-			const c = uc();
-			const st = load_settings(c);
-			const srv = load_server(c, st.interface);
-			if (!srv.exists)
-				return { error: srv.error ?? `Interface ${st.interface} ist noch nicht eingerichtet` };
-			const p = find_peer(c, st.interface, req.args?.id);
-			if (!p)
-				return { error: 'Client nicht gefunden' };
+			const o = open_peer(req.args?.id);
+			if (o.error)
+				return o;
+			const { c, st, srv, p } = o;
 			if (!p.has_config)
 				return { error: 'Für diesen Client ist kein privater Schlüssel gespeichert (z. B. in LuCI ohne Schlüssel angelegt)' };
 			if (st.endpoint == '')
@@ -658,8 +667,7 @@ const methods = {
 				else
 					c.set('wgclients', 'main', k, v[k]);
 			}
-			c.save('wgclients');
-			c.commit('wgclients');
+			commit(c, 'wgclients');
 
 			const warnings = [];
 			const st = load_settings(c);
@@ -668,8 +676,7 @@ const methods = {
 				if (!valid_port(v.port))
 					return { error: 'Ungültiger Port' };
 				c.set('network', st.interface, 'listen_port', v.port);
-				c.save('network');
-				c.commit('network');
+				commit(c, 'network');
 				c.load('firewall');
 				let changed = false;
 				c.foreach('firewall', 'rule', function(s) {
@@ -679,11 +686,10 @@ const methods = {
 					}
 				});
 				if (changed) {
-					c.save('firewall');
-					c.commit('firewall');
-					push(warnings, ...sys_warn('/etc/init.d/firewall reload', 'Firewall neu laden'));
+					commit(c, 'firewall');
+					push(warnings, ...fw_reload());
 				}
-				push(warnings, ...sys_warn(`ifup ${st.interface}`, `ifup ${st.interface}`));
+				push(warnings, ...sys_warn(`ifup ${st.interface}`));
 				push(warnings, 'Port geändert: Alle Clients brauchen eine neue Konfiguration (QR-Code neu scannen).');
 			}
 			return { warnings: warnings };
@@ -704,12 +710,11 @@ const methods = {
 				const s = c.get_all('network', n);
 				if (s && s.proto != 'wireguard')
 					return { error: `Interface ${n} ist kein WireGuard-Interface` };
-				if (s && is_outgoing(c, n))
+				if (s && wg_info(c, n).outgoing)
 					return { error: `Interface ${n} ist ein ausgehender Tunnel und kann nicht verwaltet werden` };
 				c.set('wgclients', 'main', 'interface', n);
 			}
-			c.save('wgclients');
-			c.commit('wgclients');
+			commit(c, 'wgclients');
 			return { warnings: [] };
 		}
 	},
@@ -730,7 +735,7 @@ const methods = {
 			if (!valid_port(a.port))
 				return { error: 'Ungültiger Port' };
 			const priv = run(`${WG} genkey`);
-			if (!is_key(priv ?? ''))
+			if (!is_key(priv))
 				return { error: 'Schlüssel konnte nicht erzeugt werden (wireguard-tools installiert?)' };
 			const addrs = [ a.subnet ];
 			if (a.ipv6) {
@@ -743,17 +748,16 @@ const methods = {
 			c.set('network', n, 'private_key', priv);
 			c.set('network', n, 'listen_port', `${a.port}`);
 			c.set('network', n, 'addresses', addrs);
-			c.save('network');
-			c.commit('network');
+			commit(c, 'network');
 			const warnings = [];
 			if (a.firewall) {
 				const err = setup_firewall(c, n, a.port, a.ipv6);
 				if (err)
 					push(warnings, 'Firewall nicht eingerichtet: ' + err);
 				else
-					push(warnings, ...sys_warn('/etc/init.d/firewall reload', 'Firewall neu laden'));
+					push(warnings, ...fw_reload());
 			}
-			push(warnings, ...sys_warn(`ifup ${n}`, `ifup ${n}`));
+			push(warnings, ...sys_warn(`ifup ${n}`));
 			return { warnings: warnings };
 		}
 	}

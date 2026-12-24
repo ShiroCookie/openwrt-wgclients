@@ -61,6 +61,24 @@ function textInput(name, value, placeholder) {
 	return E('input', { 'class': 'cbi-input-text', 'type': 'text', 'name': name, 'value': value ?? '', 'placeholder': placeholder ?? '' });
 }
 
+// Name field: max. 64 characters, Enter submits.
+function nameInput(value, placeholder, submit) {
+	const input = textInput('name', value, placeholder);
+	input.maxLength = 64;
+	input.addEventListener('keydown', (ev) => { if (ev.key == 'Enter') submit(); });
+	return input;
+}
+
+// "Cancel" plus one action button, right-aligned at the bottom of a dialog.
+function modalActions(label, cls, click) {
+	return E('div', { 'class': 'right' }, [
+		E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Abbrechen')), ' ',
+		E('button', { 'class': 'btn ' + cls, 'click': click }, label)
+	]);
+}
+
+const TUNNEL_HELP = _('Was der Client über das VPN schickt. „Standard“ nimmt die Erlaubten Netze aus den Einstellungen.');
+
 const TUNNEL_LABELS = { '': _('Standard'), all: _('Alles durch den Tunnel'), home: _('Nur Heimnetz') };
 
 function tunnelSelect(value) {
@@ -97,6 +115,18 @@ return view.extend({
 		});
 	},
 
+	// Run a backend call, show errors/warnings, then reload the data.
+	act: function(call, after) {
+		return call.then(check).then((res) => { if (after) after(res); return this.refresh(); }).catch(() => {});
+	},
+
+	// After a refresh: show the QR code of a client, if an endpoint is set.
+	showQRById: function(id) {
+		const p = this.data.peers.find((x) => x.id == id);
+		if (p && this.data.settings.endpoint)
+			return this.showQR(p);
+	},
+
 	/* ---------- dialogs ---------- */
 
 	showQR: function(peer) {
@@ -125,69 +155,54 @@ return view.extend({
 	},
 
 	addClient: function() {
-		const input = textInput('name', '', _('z. B. Handy, Laptop …'));
 		const tunnel = tunnelSelect('');
-		input.maxLength = 64;
 		const submit = () => {
 			const name = input.value.trim();
 			if (!name)
 				return input.focus();
 			ui.hideModal();
 			return callAdd(name, tunnel.value).then(check).then((res) => this.refresh().then(() => {
-				const p = this.data.peers.find((x) => x.id == res.id);
-				if (p && this.data.settings.endpoint)
-					return this.showQR(p);
 				if (!this.data.settings.endpoint)
 					notify(_('Client angelegt. Für den QR-Code bitte zuerst den Endpoint in den Einstellungen eintragen.'), 'warning');
+				return this.showQRById(res.id);
 			})).catch(() => {});
 		};
-		input.addEventListener('keydown', (ev) => { if (ev.key == 'Enter') submit(); });
+		const input = nameInput('', _('z. B. Handy, Laptop …'), submit);
 		ui.showModal(_('Neuer Client'), [
 			field(_('Name'), input),
-			field(_('Tunnel'), tunnel, _('Was der Client über das VPN schickt. „Standard“ nimmt die Erlaubten Netze aus den Einstellungen.')),
-			E('div', { 'class': 'right' }, [
-				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Abbrechen')), ' ',
-				E('button', { 'class': 'btn cbi-button-positive', 'click': submit }, _('Anlegen'))
-			])
+			field(_('Tunnel'), tunnel, TUNNEL_HELP),
+			modalActions(_('Anlegen'), 'cbi-button-positive', submit)
 		]);
 		input.focus();
 	},
 
 	editClient: function(peer) {
-		const input = textInput('name', peer.name);
 		const tunnel = tunnelSelect(peer.tunnel ?? '');
-		input.maxLength = 64;
 		const submit = () => {
 			const changed = tunnel.value != (peer.tunnel ?? '');
 			ui.hideModal();
-			return callUpdate(peer.id, input.value, undefined, changed ? tunnel.value : undefined).then(check).then(() => {
+			return this.act(callUpdate(peer.id, input.value, undefined, changed ? tunnel.value : undefined), () => {
 				if (changed && peer.has_config)
 					notify(_('Tunnel geändert: Den QR-Code auf dem Gerät neu scannen, damit die Änderung greift.'), 'warning');
-				return this.refresh();
-			}).catch(() => {});
+			});
 		};
+		const input = nameInput(peer.name, null, submit);
 		const rekey = () => {
 			if (!confirm(_('Neuen Schlüssel für „%s“ erzeugen? Die bisherige Konfiguration auf dem Gerät funktioniert danach nicht mehr.').format(peer.name)))
 				return;
 			ui.hideModal();
 			return callRekey(peer.id).then(check).then(() => this.refresh()).then(() => {
 				notify(_('Neuer Schlüssel erzeugt. Bitte den QR-Code auf dem Gerät neu scannen.'));
-				const p = this.data.peers.find((x) => x.id == peer.id);
-				if (p && this.data.settings.endpoint)
-					return this.showQR(p);
+				return this.showQRById(peer.id);
 			}).catch(() => {});
 		};
-		input.addEventListener('keydown', (ev) => { if (ev.key == 'Enter') submit(); });
 		ui.showModal(_('Client bearbeiten'), [
 			field(_('Name'), input),
-			field(_('Tunnel'), tunnel, _('Was der Client über das VPN schickt. „Standard“ nimmt die Erlaubten Netze aus den Einstellungen.')),
+			field(_('Tunnel'), tunnel, TUNNEL_HELP),
 			field(_('Schlüssel'), E('button', { 'class': 'btn cbi-button-negative', 'click': rekey }, _('Neuen Schlüssel erzeugen')),
 				peer.has_config ? _('Zum Beispiel wenn das Gerät verloren ging. Name und IP bleiben gleich.')
 				                : _('Für diesen Client ist kein privater Schlüssel gespeichert. Mit einem neuen Schlüssel gibt es auch einen QR-Code.')),
-			E('div', { 'class': 'right' }, [
-				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Abbrechen')), ' ',
-				E('button', { 'class': 'btn cbi-button-positive', 'click': submit }, _('Speichern'))
-			])
+			modalActions(_('Speichern'), 'cbi-button-positive', submit)
 		]);
 		input.focus();
 	},
@@ -195,18 +210,15 @@ return view.extend({
 	deleteClient: function(peer) {
 		ui.showModal(_('„%h“ löschen?').format(peer.name), [
 			E('p', _('Der Client kann sich danach nicht mehr verbinden. Das lässt sich nicht rückgängig machen.')),
-			E('div', { 'class': 'right' }, [
-				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Abbrechen')), ' ',
-				E('button', { 'class': 'btn cbi-button-negative', 'click': () => {
-					ui.hideModal();
-					return callDelete(peer.id).then(check).then(() => this.refresh()).catch(() => {});
-				} }, _('Löschen'))
-			])
+			modalActions(_('Löschen'), 'cbi-button-negative', () => {
+				ui.hideModal();
+				return this.act(callDelete(peer.id));
+			})
 		]);
 	},
 
 	toggleClient: function(peer) {
-		return callUpdate(peer.id, undefined, !peer.disabled).then(check).then(() => this.refresh()).catch(() => {});
+		return this.act(callUpdate(peer.id, undefined, !peer.disabled));
 	},
 
 	showSettings: function() {
@@ -234,17 +246,14 @@ return view.extend({
 			field(_('Keepalive (Sek.)'), f.keepalive),
 			field(_('MTU'), f.mtu, _('Leer lassen für automatisch. Bei PPPoE/DS-Lite ggf. 1280–1380.')),
 			E('p', { 'style': 'opacity:.75' }, _('Änderungen gelten für neu erzeugte QR-Codes und Konfigurationen.')),
-			E('div', { 'class': 'right' }, [
-				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Abbrechen')), ' ',
-				E('button', { 'class': 'btn cbi-button-positive', 'click': () => {
-					if (f.port.value.trim() != (srv.port ?? '') &&
-					    !confirm(_('Port wirklich ändern? Alle Clients müssen danach neu eingerichtet werden.')))
-						return;
-					ui.hideModal();
-					return callSettings(f.endpoint.value, f.port.value, f.dns.value, f.allowed_ips.value, f.keepalive.value, f.mtu.value)
-						.then(check).then(() => { notify(_('Gespeichert')); return this.refresh(); }).catch(() => {});
-				} }, _('Speichern'))
-			])
+			modalActions(_('Speichern'), 'cbi-button-positive', () => {
+				if (f.port.value.trim() != (srv.port ?? '') &&
+				    !confirm(_('Port wirklich ändern? Alle Clients müssen danach neu eingerichtet werden.')))
+					return;
+				ui.hideModal();
+				return this.act(callSettings(f.endpoint.value, f.port.value, f.dns.value, f.allowed_ips.value, f.keepalive.value, f.mtu.value),
+					() => notify(_('Gespeichert')));
+			})
 		]);
 	},
 
@@ -351,8 +360,7 @@ return view.extend({
 		if (!list.some((i) => i.name == cur))
 			opts.push(E('option', { 'value': cur, 'selected': '' }, [ _('%s (neu anlegen)').format(cur) ]));
 		return E('select', { 'class': 'cbi-input-select', 'style': 'width:auto;margin:0 .3em',
-			'change': ui.createHandlerFn(this, (ev) => callSetIface(ev.target.value)
-				.then(check).then(() => this.refresh()).catch(() => {})) }, opts);
+			'change': ui.createHandlerFn(this, (ev) => this.act(callSetIface(ev.target.value))) }, opts);
 	},
 
 	renderAll: function() {
