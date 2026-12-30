@@ -3,7 +3,7 @@ name: Build luci-app-wgclients
 on:
   push:
   workflow_dispatch:
-  # monthly rebuild with the newest SDK, so a breaking SDK change shows up early
+  # monthly rebuild, so a change in the SDK image or the actions shows up early
   schedule:
     - cron: '17 4 3 * *'
 
@@ -16,18 +16,13 @@ jobs:
     # a normal build takes ~6 min; stop a hanging SDK download instead of waiting 6 h
     timeout-minutes: 30
     env:
+      # OpenWrt 25.12.6 = firmware on the router. The 25.12.7 SDK image downloads the SDK
+      # from downloads.cdn.openwrt.org, which hung twice from GitHub (images up to .6 use
+      # mirror-03). The package is noarch, so the exact point release hardly matters.
+      SDK_ARCH: aarch64_cortex-a53-25.12.6
       HAS_FEED_KEY: ${{ secrets.APK_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/checkout@v7
-
-      # Newest OpenWrt 25.12.x SDK image; falls back to the pinned one if Docker Hub can't be asked.
-      - name: Pick SDK version
-        run: |
-          fallback=25.12.7
-          latest=$(curl -fsS 'https://hub.docker.com/v2/repositories/openwrt/sdk/tags?page_size=100&name=aarch64_cortex-a53-25.12.' |
-            jq -r '.results[].name' | sed -n 's/^aarch64_cortex-a53-\(25\.12\.[0-9]*\)$/\1/p' | sort -V | tail -1) || true
-          echo "SDK_ARCH=aarch64_cortex-a53-${latest:-$fallback}" >> "$GITHUB_ENV"
-          echo "SDK: ${latest:-$fallback}"
 
       - name: Build with the official OpenWrt 25.12 SDK
         uses: openwrt/gh-action-sdk@v11
