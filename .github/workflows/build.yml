@@ -16,24 +16,51 @@ jobs:
     # a normal build takes ~6 min; stop a hanging SDK download instead of waiting 6 h
     timeout-minutes: 30
     env:
-      # OpenWrt 25.12.6 = firmware on the router. The 25.12.7 SDK image downloads the SDK
-      # from downloads.cdn.openwrt.org, which hung twice from GitHub (images up to .6 use
-      # mirror-03). The package is noarch, so the exact point release hardly matters.
-      SDK_ARCH: aarch64_cortex-a53-25.12.6
+      # Where the SDK image downloads the SDK from (its own default, the CDN, hung twice).
+      UPSTREAM_URL: https://downloads.openwrt.org
       HAS_FEED_KEY: ${{ secrets.APK_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/checkout@v7
 
+      # Newest OpenWrt 25.12.x SDK image; falls back to the pinned one if Docker Hub can't be asked.
+      - name: Pick SDK version
+        run: |
+          fallback=25.12.7
+          latest=$(curl -fsS 'https://hub.docker.com/v2/repositories/openwrt/sdk/tags?page_size=100&name=aarch64_cortex-a53-25.12.' |
+            jq -r '.results[].name' | sed -n 's/^aarch64_cortex-a53-\(25\.12\.[0-9]*\)$/\1/p' | sort -V | tail -1) || true
+          echo "SDK_ARCH=aarch64_cortex-a53-${latest:-$fallback}" >> "$GITHUB_ENV"
+          echo "SDK: ${latest:-$fallback}"
+
+      # Same as openwrt/gh-action-sdk, whose entrypoint is used, but that action
+      # can't pass UPSTREAM_URL into the container.
+      - name: Get the OpenWrt SDK build script
+        uses: actions/checkout@v7
+        with:
+          repository: openwrt/gh-action-sdk
+          ref: v11
+          path: .sdk-action
+
       - name: Build with the official OpenWrt 25.12 SDK
-        uses: openwrt/gh-action-sdk@v11
         env:
-          ARCH: ${{ env.SDK_ARCH }}
           FEEDNAME: wgclients
           PACKAGES: luci-app-wgclients
-          NO_REFRESH_CHECK: true
-          NO_SHFMT_CHECK: true
+          NO_REFRESH_CHECK: 1
+          NO_SHFMT_CHECK: 1
           INDEX: 1
           PRIVATE_KEY: ${{ secrets.APK_PRIVATE_KEY }}
+        run: |
+          printf 'timeout = 60\ntries = 5\nretry_connrefused = on\n' > .sdk-action/wgetrc
+          sudo chown -R 1000:1000 "$GITHUB_WORKSPACE"
+          docker run --rm \
+            --env UPSTREAM_URL --env FEEDNAME --env PACKAGES --env NO_REFRESH_CHECK \
+            --env NO_SHFMT_CHECK --env INDEX --env PRIVATE_KEY --env WGETRC=/sdk-action/wgetrc \
+            -v "$GITHUB_WORKSPACE/.sdk-action:/sdk-action:ro" \
+            -v "$GITHUB_WORKSPACE:/artifacts" -v "$GITHUB_WORKSPACE:/feed" \
+            --entrypoint /bin/bash "openwrt/sdk:$SDK_ARCH" /sdk-action/entrypoint.sh
+
+      - name: Restore file ownership
+        if: always()
+        run: sudo chown -R --reference="$GITHUB_WORKSPACE/.." "$GITHUB_WORKSPACE"
 
       - name: Upload package
         uses: actions/upload-artifact@v7
