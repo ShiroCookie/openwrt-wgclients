@@ -3,6 +3,9 @@ name: Build luci-app-wgclients
 on:
   push:
   workflow_dispatch:
+  # monthly rebuild with the newest SDK, so a breaking SDK change shows up early
+  schedule:
+    - cron: '17 4 3 * *'
 
 permissions:
   contents: write
@@ -13,14 +16,21 @@ jobs:
     env:
       HAS_FEED_KEY: ${{ secrets.APK_PRIVATE_KEY != '' }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v7
+
+      # Newest OpenWrt 25.12.x SDK image; falls back to the pinned one if Docker Hub can't be asked.
+      - name: Pick SDK version
+        run: |
+          fallback=25.12.7
+          latest=$(curl -fsS 'https://hub.docker.com/v2/repositories/openwrt/sdk/tags?page_size=100&name=aarch64_cortex-a53-25.12.' |
+            jq -r '.results[].name' | sed -n 's/^aarch64_cortex-a53-\(25\.12\.[0-9]*\)$/\1/p' | sort -V | tail -1) || true
+          echo "SDK_ARCH=aarch64_cortex-a53-${latest:-$fallback}" >> "$GITHUB_ENV"
+          echo "SDK: ${latest:-$fallback}"
 
       - name: Build with the official OpenWrt 25.12 SDK
-        uses: openwrt/gh-action-sdk@main
+        uses: openwrt/gh-action-sdk@v11
         env:
-          ARCH: aarch64_cortex-a53-25.12.0
+          ARCH: ${{ env.SDK_ARCH }}
           FEEDNAME: wgclients
           PACKAGES: luci-app-wgclients
           NO_REFRESH_CHECK: true
@@ -29,7 +39,7 @@ jobs:
           PRIVATE_KEY: ${{ secrets.APK_PRIVATE_KEY }}
 
       - name: Upload package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: luci-app-wgclients
           path: bin/packages/*/wgclients/*.apk
@@ -38,7 +48,7 @@ jobs:
       - name: Show package contents
         continue-on-error: true
         run: |
-          docker run --rm -v "$PWD/bin:/out:ro" openwrt/sdk:aarch64_cortex-a53-25.12.0 \
+          docker run --rm -v "$PWD/bin:/out:ro" openwrt/sdk:$SDK_ARCH \
             sh -c 'for f in /out/packages/*/wgclients/*.apk; do echo "== $f"; /builder/staging_dir/host/bin/apk adbdump "$f"; done'
 
       - name: Publish as release "latest"
@@ -50,7 +60,7 @@ jobs:
           gh release create latest bin/packages/*/wgclients/*.apk \
             --target "$GITHUB_SHA" \
             --title "luci-app-wgclients (latest build)" \
-            --notes "Built from ${GITHUB_SHA::7} with the official OpenWrt 25.12 SDK. Install: apk add --allow-untrusted luci-app-wgclients-*.apk"
+            --notes "Built from ${GITHUB_SHA::7} with the official OpenWrt SDK ${SDK_ARCH#*-a53-}. Install: apk add --allow-untrusted luci-app-wgclients-*.apk"
 
       # Signed apk feed on GitHub Pages (branch gh-pages). Needs the secret
       # APK_PRIVATE_KEY (ECDSA prime256v1, PEM); the public key is derived from it.
