@@ -13,6 +13,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # a normal build takes ~6 min; stop a hanging SDK download instead of waiting 6 h
+    timeout-minutes: 30
     env:
       HAS_FEED_KEY: ${{ secrets.APK_PRIVATE_KEY != '' }}
     steps:
