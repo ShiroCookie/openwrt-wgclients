@@ -16,8 +16,6 @@ jobs:
     # a normal build takes ~6 min; stop a hanging SDK download instead of waiting 6 h
     timeout-minutes: 30
     env:
-      # Where the SDK image downloads the SDK from (its own default, the CDN, hung twice).
-      UPSTREAM_URL: https://downloads.openwrt.org
       HAS_FEED_KEY: ${{ secrets.APK_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/checkout@v7
@@ -30,6 +28,25 @@ jobs:
             jq -r '.results[].name' | sed -n 's/^aarch64_cortex-a53-\(25\.12\.[0-9]*\)$/\1/p' | sort -V | tail -1) || true
           echo "SDK_ARCH=aarch64_cortex-a53-${latest:-$fallback}" >> "$GITHUB_ENV"
           echo "SDK: ${latest:-$fallback}"
+
+      # The SDK image downloads ~250 MB at start. From GitHub the official servers are
+      # sometimes very slow, so measure a few mirrors and use the fastest (UPSTREAM_URL).
+      - name: Pick download mirror
+        run: |
+          ver=${SDK_ARCH#aarch64_cortex-a53-}
+          path="releases/$ver/targets/bcm27xx/bcm2710"
+          best= ; best_speed=0
+          for m in https://downloads.openwrt.org https://downloads.cdn.openwrt.org \
+                   https://ftp.halifax.rwth-aachen.de/openwrt https://mirror.netcologne.de/openwrt \
+                   https://mirrors.dotsrc.org/openwrt; do
+            f=$(curl -fsS --max-time 15 "$m/$path/sha256sums" | sed -n 's/.*\*\(openwrt-sdk-.*\.tar\.[a-z]*\)$/\1/p' | head -1) || continue
+            [ -n "$f" ] || continue
+            speed=$(curl -fsS -o /dev/null --max-time 15 -r 0-20000000 -w '%{speed_download}' "$m/$path/$f" || true)
+            speed=${speed%%.*}; echo "$m: ${speed:-0} B/s"
+            if [ "${speed:-0}" -gt "$best_speed" ]; then best=$m; best_speed=$speed; fi
+          done
+          echo "UPSTREAM_URL=${best:-https://downloads.openwrt.org}" >> "$GITHUB_ENV"
+          echo "using ${best:-https://downloads.openwrt.org}"
 
       # Same as openwrt/gh-action-sdk, whose entrypoint is used, but that action
       # can't pass UPSTREAM_URL into the container.
